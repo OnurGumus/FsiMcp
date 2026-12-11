@@ -77,6 +77,31 @@ let ``output written by background threads arrives with the next call`` () =
     s.Eval "System.Threading.Tasks.Task.Run(fun () -> System.Threading.Thread.Sleep 100; printfn \"late line\") |> ignore" |> ok |> ignore
     s.Eval "System.Threading.Thread.Sleep 600\n1" |> ok |> has "late line"
 
+// ---------------------------------------------------------------- fsi compatibility
+
+[<Fact>]
+let ``fsi.CommandLineArgs is available in every eval`` () =
+    use s = start ()
+    let r = s.Eval "fsi.CommandLineArgs" |> ok
+    has "val it: string array" r
+
+[<Fact>]
+let ``a loaded script can read fsi.CommandLineArgs`` () =
+    let dir = copyFixture "SampleLib"
+    let script = Path.Combine(dir, "args.fsx")
+    File.WriteAllText(script, "let loadedArgs = fsi.CommandLineArgs\n")
+    use s = start ()
+    s.Eval $"#load @\"{script}\"" |> ok |> ignore
+    s.Eval "Args.loadedArgs" |> ok |> has "val it: string array"
+
+[<Fact>]
+let ``the fsi shim leaves the other session bindings alone`` () =
+    use s = start ()
+    s.Call("bindings", (obj ())) |> ok |> has "it: unit"
+    s.Eval "let value = 41" |> ok |> has "val value: int"
+    s.Eval "value + 1" |> ok |> has "val it: int = 42"
+    s.Call("bindings", (obj ())) |> ok |> has "value: int"
+
 // ---------------------------------------------------------------- typecheck
 
 [<Fact>]

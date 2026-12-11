@@ -42,7 +42,8 @@ Prefer not to install? `dnx FsiMcp --yes` runs it straight from NuGet.
   type and call site. Every slow eval also reports its time, allocations and GC counts. `measure` gives
   time and bytes per call of an expression, for comparing two ways to write it.
 - **Your helpers, always there.** A `prelude` script is re-loaded into every fresh session.
-- **All of FSI.** `#r "nuget: ..."`, `#load`, `open`, everything `dotnet fsi` does.
+- **All of FSI.** `#r "nuget: ..."`, `#load`, `open`, `fsi.CommandLineArgs` (an eval has no script
+  arguments, so it is `[| "fsi" |]`), everything `dotnet fsi` does.
 
 ## Tools
 
