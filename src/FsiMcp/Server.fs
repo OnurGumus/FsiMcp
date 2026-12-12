@@ -98,6 +98,35 @@ type private ToolOutput = { Text: string; IsError: bool; Structured: obj option 
 
 let private plain (text: string, isError: bool) = { Text = text; IsError = isError; Structured = None }
 
+/// The text form of a zero check/run result; the record itself is the structured content.
+let private zeroOutput (r: ZeroCheck.ZeroResult) =
+    let sb = StringBuilder()
+    let what = if r.Oracle = "zero03-managed-fsc" then "zero03 managed compile" else r.Oracle
+    sb.AppendLine($"zero {r.SdkVersion} · {what} · {r.ElapsedMs:F0} ms: {r.Errors} errors, {r.Warnings} warnings, {r.Notes} notes")
+    |> ignore
+    for d in r.Diagnostics do
+        let where = if d.Path = "" then "" else $"{d.Path}:{d.Line}:{d.Column} "
+        sb.AppendLine($"{where}{d.Severity} {d.Code} [{d.Rule}] {d.Message}") |> ignore
+        if d.Explanation <> "" then sb.AppendLine($"  why: {d.Explanation}") |> ignore
+    match r.Run with
+    | :? ZeroCheck.ZeroRun as run ->
+        let timed = if run.TimedOut then " (timed out)" else ""
+        sb.AppendLine($"run: exit code {run.ExitCode}{timed}") |> ignore
+        if run.Stdout.Trim() <> "" then
+            sb.AppendLine("stdout:") |> ignore
+            sb.Append run.Stdout |> ignore
+            if not (run.Stdout.EndsWith "\n") then sb.AppendLine() |> ignore
+        if run.Stderr.Trim() <> "" then
+            sb.AppendLine("stderr:") |> ignore
+            sb.AppendLine(run.Stderr.TrimEnd()) |> ignore
+    | _ -> ()
+    match r.Error with
+    | :? string as e -> sb.AppendLine($"error: {e}") |> ignore
+    | _ -> ()
+    { Text = sb.ToString().TrimEnd()
+      IsError = not (isNull r.Error)
+      Structured = Some(box r) }
+
 type private Front(log: TextWriter) =
     let cwd = Environment.CurrentDirectory
     let mutable loaded: Resolved option = None
@@ -113,6 +142,8 @@ type private Front(log: TextWriter) =
     let mutable lastSurface: (string * string list) option = None
     // check_project runs here in the server process, never in the worker.
     let checker = lazy (ProjectChecker.Checker())
+    // zero checks run in the server process too; the checker owns a throw-away zero project.
+    let zero = lazy (new ZeroCheck.Checker())
 
     let workerEnv () =
         (if gcServer then [ "DOTNET_gcServer", "1" ] else []) @ extraEnv
@@ -187,6 +218,7 @@ type private Front(log: TextWriter) =
     member _.Shutdown() =
         kill ()
         snapshotDir |> Option.iter Snapshot.delete
+        if zero.IsValueCreated then (zero.Value :> IDisposable).Dispose()
 
     member _.Eval(code: string, timeoutSeconds: int, returnStructured: bool, ct) =
         let (text, isError), root, restarted, requestMs =
@@ -233,7 +265,13 @@ type private Front(log: TextWriter) =
         newArtifactsPath |> Option.iter (fun p -> artifactsPath <- (if p = "" then None else Some(Path.GetFullPath p)))
         newEnv |> Option.iter (fun e -> extraEnv <- e)
         let sw = Stopwatch.StartNew()
-        match findProjectFile path |> Result.bind (fun p -> resolveProject p build configuration artifactsPath) with
+        let resolveForLoad (p: string) =
+            let text = try File.ReadAllText p with _ -> ""
+            if text.Contains("ZeroCSharp.Sdk", StringComparison.OrdinalIgnoreCase) then
+                Error $"'{p}' is a ZeroCSharp.Sdk project: it builds for zero's runtime, not for the F# Interactive session, so load_project cannot load it. Use zero_check to check zero F# snippets, or zero_run to build and run one natively."
+            else
+                resolveProject p build configuration artifactsPath
+        match findProjectFile path |> Result.bind resolveForLoad with
         | Error e -> plain (e, true) // keep the current session alive
         | Ok r ->
             let resolveSecs = sw.Elapsed.TotalSeconds
@@ -350,6 +388,14 @@ type private Front(log: TextWriter) =
                 let label = match mode with Profiler.Cpu -> "cpu" | Profiler.Alloc -> "alloc"
                 plain ($"{text}\n\n--- profile ({label}) ---\n{report}", isError)
 
+    /// Check a snippet against zero's compile-time subset; the session is untouched.
+    member _.ZeroCheck(code: string, timeoutSeconds: int, ct) =
+        zeroOutput (zero.Value.Check(code, timeoutSeconds, ct))
+
+    /// Opt-in: build the snippet natively with the zero SDK and run it once.
+    member _.ZeroRun(code: string, timeoutSeconds: int, ct) =
+        zeroOutput (zero.Value.Run(code, timeoutSeconds, ct))
+
 let private toolsJson =
     JsonDocument.Parse(
         """
@@ -409,7 +455,20 @@ let private toolsJson =
         "expr": { "type": "string", "description": "An F# expression that computes a value (not a function), e.g. List.init 100 id |> List.sum" },
         "iterations": { "type": "integer", "description": "Number of calls, 10 to 1000000 (default: as many as fit in about 1 s)" },
         "timeout_seconds": { "type": "integer", "description": "Kill the session after this many seconds (default 60); state is lost. Each call should take well under a second; very slow expressions need a larger timeout_seconds" } },
-      "required": ["expr"] } }
+      "required": ["expr"] } },
+  { "name": "zero_check",
+    "description": "Check F# code against zero's compile-time subset WITHOUT running it: the ZeroCSharp.Sdk zero03 managed compile of a native target (not the ZeroTarget=dotnet path, which compiles against .NET's libraries and accepts .NET-only code). Returns the compiler diagnostics, each with a named zero rule and an explanation, plus warnings the compiler cannot express (synchronous try ... with; a value made in an arena scope stored outside it). Never touches the F# Interactive session. It proves compile-time properties only: arena lifetime, leaks and use-after-free are run-time facts that only a native run can show.",
+    "inputSchema": { "type": "object", "properties": {
+        "code": { "type": "string", "description": "F# code to check" },
+        "timeout_seconds": { "type": "integer", "description": "Give up on the compiler after this many seconds (default 60)" } },
+      "required": ["code"] } },
+  { "name": "zero_run",
+    "description": "Build F# code natively with ZeroCSharp.Sdk and run it once in a throw-away project; returns the exit code, stdout, stderr, the build's warnings (such as ZERO007) and any arena runtime message. Off by default: pass allow_run=true or start the server with FSIMCP_ZERO_RUN=1. The zero03 check runs first, so compiler errors come back without a build. Never the default, a fresh process every time, and no persistent zero session.",
+    "inputSchema": { "type": "object", "properties": {
+        "code": { "type": "string", "description": "F# code to build and run" },
+        "allow_run": { "type": "boolean", "description": "Opt in to building and running (or set FSIMCP_ZERO_RUN=1)" },
+        "timeout_seconds": { "type": "integer", "description": "Give up on the compiler/build after this many seconds and on the program after this many seconds (default 30)" } },
+      "required": ["code"] } }
 ]
 """
     )
@@ -483,6 +542,11 @@ let run () =
             let mode = match str a "mode" with "alloc" -> Profiler.Alloc | _ -> Profiler.Cpu
             front.Profile(str a "code", mode, argInt a "top" 15, argInt a "timeout_seconds" 120, ct)
         | "measure" -> front.Measure(str a "expr", argInt a "iterations" 0, argInt a "timeout_seconds" 60, ct)
+        | "zero_check" -> front.ZeroCheck(str a "code", argInt a "timeout_seconds" 60, ct)
+        | "zero_run" ->
+            let allow = argBool a "allow_run" false || Environment.GetEnvironmentVariable "FSIMCP_ZERO_RUN" = "1"
+            if allow then front.ZeroRun(str a "code", argInt a "timeout_seconds" 30, ct)
+            else plain ("zero_run is off: pass allow_run=true, or start the server with FSIMCP_ZERO_RUN=1. zero_check checks code without running it.", true)
         | other -> plain ($"Unknown tool: {other}", true)
 
     let handle (line: string) =

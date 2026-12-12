@@ -161,6 +161,28 @@ count suggests. `timeout_seconds` (default 60) works as for `eval`. Each call sh
 second; with the default `iterations` the whole run is about 14 calls' worth for a slow expression, so
 very slow expressions (or many iterations of a slow one) need a larger `timeout_seconds`.
 
+## Zero mode
+
+`zero_check` answers "would this compile for zero?" without a zero session. It keeps a throw-away
+`ZeroCSharp.Sdk` project in a cache folder and, once per pinned SDK, asks the SDK's design-time build for
+the exact F# compiler invocation of the zero03 managed phase (the first phase of a native target build,
+which references zerocore and `lib/`). Each snippet is written to that project and compiled by replaying
+the saved invocation in a child `fsc` process; the diagnostics are parsed and explained by named rules.
+
+The `ZeroTarget=dotnet` build is deliberately not the oracle: it compiles the same source against .NET's
+libraries, so reflection, `System.IO.DirectoryInfo` and other .NET-only code pass there while the zero03
+phase refuses them.
+
+The rule layer only explains compiler diagnostics and adds what the compiler cannot say: a warning for
+`try ... with` outside `async`/`task` (zero has no exception handler there), a heuristic lint for an
+arena-made value stored into an outer ref/mutable/collection, and version notes for constructs the pinned
+SDK accepts (for example `ResizeArray`). It is not a second detector of zero compatibility.
+
+`zero_run` is opt-in (`allow_run: true` or `FSIMCP_ZERO_RUN=1`): it builds the same project natively for
+the host RID and runs the program once with a timeout, returning exit code, stdout, stderr and build
+warnings such as `ZERO007`. Arena lifetime, leaks and use-after-free are run-time facts; the SDK has no
+leak report, and `Arena.DebugChecks`/`Arena.GuardPages` are what make a bad access stop the program.
+
 ## Client configuration
 
 Install once with `dotnet tool install -g FsiMcp` (update with `dotnet tool update -g FsiMcp`), then:

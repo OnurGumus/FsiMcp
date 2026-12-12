@@ -56,6 +56,32 @@ Prefer not to install? `dnx FsiMcp --yes` runs it straight from NuGet.
 | `profile` | run F# like `eval` and report where the CPU time or the allocations went |
 | `bindings` | list what the session has defined |
 | `measure` | time and allocations per call of an expression |
+| `zero_check` | check F# against zero's compile-time subset, with named rules (never runs it) |
+| `zero_run` | opt-in: build the snippet natively with the zero SDK and run it once |
+
+## Zero mode
+
+`zero_check` checks F# code against zero's compile-time subset: the **zero03 managed compile** of a
+`ZeroCSharp.Sdk` native target, the phase that references zerocore and `lib/`. It is *not* the
+`ZeroTarget=dotnet` build: that one compiles against .NET's own libraries and accepts code that the
+zero03 phase refuses (reflection, `System.IO.DirectoryInfo`, ...). `zero_check` never runs the code and
+never touches the F# Interactive session. It returns the compiler diagnostics, each with a named zero
+rule and an explanation (`%A` needs reflection, quotations are absent, the one-argument
+`JsonSerializer`, static `Regex`, missing `System.IO`/`Environment` members), plus the warnings the
+compiler cannot express: a synchronous `try ... with` (no handler in zero), and a value made in an
+`arena` scope stored into something outside it (a heuristic lint, not the memory model).
+
+`zero_run` is the opt-in other half: it builds the snippet natively with the pinned
+`ZeroCSharp.Sdk` (default 0.20.0; `FSIMCP_ZERO_SDK_VERSION` overrides it) and runs it once, returning
+the exit code, stdout, stderr and the build's warnings (such as `ZERO007`). It is off unless the call
+passes `allow_run: true` or the server was started with `FSIMCP_ZERO_RUN=1`. Every run is a fresh
+process in a throw-away project; there is no persistent zero session.
+
+What `zero_check` proves is compile-time only. Arena lifetime, leaks and use-after-free are run-time
+facts that only a native run can show, and even then only with `Arena.DebugChecks` (or
+`Arena.GuardPages`) turned on. The SDK exposes no leak report; a bad arena use stops the program with a
+message, which `zero_run` returns in stderr. `load_project` refuses a `ZeroCSharp.Sdk` project for the
+same reason: it builds for zero's runtime, not for the F# Interactive session.
 
 [How it works](https://github.com/OnurGumus/FsiMcp/blob/main/docs/how-it-works.md) ·
 [Releasing](https://github.com/OnurGumus/FsiMcp/blob/main/RELEASING.md) · MIT licensed
