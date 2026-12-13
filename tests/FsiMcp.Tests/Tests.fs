@@ -33,7 +33,7 @@ let ``initialize and tools/list describe the server`` () =
     Assert.Equal("2025-06-18", init.GetProperty("protocolVersion").GetString())
     let tools = s.Request("tools/list", (obj ()))
     let names = [ for t in tools.GetProperty("tools").EnumerateArray() -> t.GetProperty("name").GetString() ]
-    Assert.Equal<string list>([ "eval"; "typecheck"; "reset"; "bindings"; "profile"; "load_project"; "check_project"; "measure" ], names)
+    Assert.Equal<string list>([ "eval"; "typecheck"; "reset"; "bindings"; "profile"; "load_project"; "check_project"; "measure"; "zero_check"; "zero_run" ], names)
 
 // ---------------------------------------------------------------- eval
 
@@ -876,3 +876,226 @@ let ``a cancelled check_project does not hold up later calls`` () =
     s.Eval "1 + 1" |> ok |> has "val it: int = 2"
     Assert.True(sw.Elapsed < TimeSpan.FromSeconds 10., $"eval waited {sw.Elapsed.TotalSeconds:F1}s behind a cancelled check")
     Server.ToToolResult(s.Await(id, "check_project")) |> failed |> has "cancelled"
+
+// ---------------------------------------------------------------- zero mode
+
+let zeroCheck (s: Server) (code: string) = s.Call("zero_check", {| code = code |})
+
+let zeroDiags (r: ToolResult) =
+    [ for d in r.Structured.Value.GetProperty("diagnostics").EnumerateArray() -> d ]
+
+let ruleOf (d: System.Text.Json.JsonElement) = d.GetProperty("rule").GetString()
+let codeOf (d: System.Text.Json.JsonElement) = d.GetProperty("code").GetString()
+let severityOf (d: System.Text.Json.JsonElement) = d.GetProperty("severity").GetString()
+
+let hasRule (rule: string) (r: ToolResult) =
+    let found = zeroDiags r |> List.exists (fun d -> ruleOf d = rule)
+    Assert.True(found, $"expected rule {rule} in\n{r.Text}")
+
+[<Fact>]
+let ``zero_check: a valid zero snippet has no diagnostics`` () =
+    use s = start ()
+    let r = zeroCheck s "let xs = [ 1; 2; 3 ] |> List.map (fun x -> x * 2)\nprintfn \"%d\" (List.sum xs)" |> ok
+    has "0 errors" r
+    Assert.Empty(zeroDiags r)
+
+[<Fact>]
+let ``zero_check: %A is refused by the zero compiler and named`` () =
+    use s = start ()
+    let r = zeroCheck s "printfn \"%A\" [ 1; 2 ]" |> ok
+    let diags = zeroDiags r
+    Assert.Equal(1, diags.Length)
+    Assert.Equal("FS0741", codeOf diags.Head)
+    Assert.Equal("zero.reflection.printf-a", ruleOf diags.Head)
+    has "reflection" r
+
+[<Fact>]
+let ``zero_check: each refused construct yields its named rule`` () =
+    use s = start ()
+    zeroCheck s "let q = <@ 1 + 1 @>" |> ok |> hasRule "zero.reflection.quotation"
+    zeroCheck s "let j = System.Text.Json.JsonSerializer.Serialize 1" |> ok |> hasRule "zero.json.serializer-one-arg"
+    zeroCheck s "let r = System.Text.RegularExpressions.Regex.IsMatch(\"a\", \"a\")" |> ok |> hasRule "zero.regex.static"
+    zeroCheck s "let d = System.IO.DirectoryInfo(\".\").Exists" |> ok |> hasRule "zero.io.absent"
+    zeroCheck s "let p = System.Environment.ProcessId" |> ok |> hasRule "zero.environment.processid"
+    zeroCheck s "let p = System.Diagnostics.Process.GetCurrentProcess().Id" |> ok |> hasRule "zero.process.current"
+
+[<Fact>]
+let ``zero_check: a .NET-only construct is refused where the ordinary session accepts it`` () =
+    // The oracle is the zero03 managed compile of a native target, not ZeroTarget=dotnet: the .NET
+    // session accepts reflection, the zero03 compile does not.
+    use s = start ()
+    s.Eval "typeof<int>.Name" |> ok |> has "Int32"
+    let r = zeroCheck s "let n = typeof<int>.Name" |> ok
+    hasRule "zero.reflection.type-member" r
+    Assert.Equal("zero03-managed-fsc", r.Structured.Value.GetProperty("oracle").GetString())
+
+[<Fact>]
+let ``zero_check: try-with outside async or task warns`` () =
+    use s = start ()
+    let r = zeroCheck s "try\n    failwith \"x\"\nwith e -> printfn \"%s\" e.Message" |> ok
+    hasRule "zero.catch.sync" r
+    let inside = zeroCheck s "let t = task {\n    try\n        failwith \"x\"\n    with _ -> ()\n    return 1\n}" |> ok
+    Assert.DoesNotContain(zeroDiags inside, fun d -> ruleOf d = "zero.catch.sync")
+
+[<Fact>]
+let ``zero_check pairs nested handlers with their try`` () =
+    use s = start ()
+    let catches code =
+        zeroCheck s code |> ok |> zeroDiags
+        |> List.filter (fun d -> ruleOf d = "zero.catch.sync")
+        |> List.map (fun d -> d.GetProperty("line").GetInt32())
+    let outer = catches "try\n    try () finally ()\nwith _ -> ()"
+    Assert.Equal<int list>([1], outer)
+    let inner = catches "try\n    try () with _ -> ()\nfinally ()"
+    Assert.Equal<int list>([2], inner)
+    Assert.Empty(catches "try\n    match 1 with _ -> ()\nfinally ()")
+
+[<Fact>]
+let ``zero_check: ResizeArray gets the pinned SDK's version note`` () =
+    use s = start ()
+    let r = zeroCheck s "let xs = ResizeArray<int>()\nxs.Add 1" |> ok
+    let note = zeroDiags r |> List.find (fun d -> ruleOf d = "zero.resize-array")
+    Assert.Equal("note", severityOf note)
+    has "0.20.0" r
+
+[<Fact>]
+let ``zero_check: an arena escape is the zero compiler's own FS0041`` () =
+    use s = start ()
+    let code =
+        "let frame = Arena.Create(4096un, \"frame\")\nlet xs =\n    arena frame {\n        return [ 1; 2; 3 ]\n    }\nprintfn \"%d\" xs.Length"
+    let r = zeroCheck s code |> ok
+    let d = zeroDiags r |> List.find (fun d -> codeOf d = "FS0041")
+    Assert.Equal("zero.arena.escape", ruleOf d)
+    // The message comes from the SDK's FSharp.Control ArenaBuilder, not from a hand-written rule.
+    has "ArenaBuilder.Return" r
+
+[<Fact>]
+let ``zero_check: a valid arena frame typechecks cleanly`` () =
+    use s = start ()
+    let code =
+        "let frame = Arena.Create(4096un, \"frame\")\nlet total =\n    arena frame {\n        let evens = [ 1 .. 100 ] |> List.map (fun x -> x * 2)\n        return List.sum evens\n    }\nprintfn \"%d\" total"
+    let r = zeroCheck s code |> ok
+    Assert.DoesNotContain(zeroDiags r, fun d -> severityOf d = "error")
+
+[<Fact>]
+let ``zero_check: an arena value stored in an outer ref is linted`` () =
+    // A heuristic lint, not the memory model: the compiler cannot see this hole.
+    use s = start ()
+    let code =
+        "let keep = ref []\nlet frame = Arena.Create(4096un, \"frame\")\narena frame {\n    keep.Value <- [ 1; 2; 3 ]\n}"
+    zeroCheck s code |> ok |> hasRule "zero.arena.outer-store"
+
+[<Fact>]
+let ``zero_check does not run the snippet`` () =
+    use s = start ()
+    let r = zeroCheck s "printfn \"SIDE EFFECT\"\nlet x = 1" |> ok
+    lacks "SIDE EFFECT" r
+
+[<Fact>]
+let ``zero_check leaves the ordinary eval and typecheck path unchanged`` () =
+    use s = start ()
+    s.Eval "let kept = 41" |> ok |> has "val kept: int" |> ignore
+    s.Typecheck "let next = kept + 1" |> ok |> has "val next: int" |> ignore
+    zeroCheck s "printfn \"%A\" [ 1 ]" |> ok |> ignore
+    s.Eval "kept + 1" |> ok |> has "val it: int = 42"
+
+[<Fact>]
+let ``zero_run is off unless asked`` () =
+    use s = start ()
+    s.Call("zero_run", {| code = "printfn \"ran\"" |}) |> failed |> has "allow_run"
+
+[<Fact>]
+let ``zero_run builds natively and returns an arena program's output`` () =
+    use s = (new Server(env = [ "FSIMCP_ZERO_RUN", "1" ])).Start()
+    let code =
+        "[<Safety \"the total is an int; nothing from the arena is kept\">]\n[<EntryPoint>]\nlet main _ =\n    let frame = Arena.Create(4096un, \"frame\")\n    let total = arena frame {\n        let evens = [ 1 .. 100 ] |> List.map (fun x -> x * 2)\n        return List.sum evens\n    }\n    printfn \"total %d\" total\n    0"
+    let r = s.Call("zero_run", {| code = code; timeout_seconds = 90 |}) |> ok
+    has "total 10100" r
+    has "exit code 0" r
+    Assert.Equal(0, r.Structured.Value.GetProperty("run").GetProperty("exitCode").GetInt32())
+
+[<Fact>]
+let ``zero_run returns a failing program's exit code and stderr`` () =
+    use s = (new Server(env = [ "FSIMCP_ZERO_RUN", "1" ])).Start()
+    let code = "[<EntryPoint>]\nlet main _ =\n    eprintfn \"boom\"\n    printfn \"out\"\n    3"
+    let r = s.Call("zero_run", {| code = code; timeout_seconds = 90 |}) |> ok
+    let run = r.Structured.Value.GetProperty("run")
+    Assert.Equal(3, run.GetProperty("exitCode").GetInt32())
+    has "exit code 3" r
+    has "boom" r
+    has "out" r
+
+[<Fact>]
+let ``zero_run drains both full pipes and limits retained output`` () =
+    use s = start ()
+    let code = "for i in 1 .. 5000 do\n    printf \"0123456789abcdef\"\n    eprintf \"0123456789abcdef\""
+    let r = s.Call("zero_run", {| code = code; allow_run = true; timeout_seconds = 90 |}) |> ok
+    let run = r.Structured.Value.GetProperty("run")
+    Assert.Equal(0, run.GetProperty("exitCode").GetInt32())
+    for stream in [ "stdout"; "stderr" ] do
+        let text = run.GetProperty(stream).GetString()
+        Assert.StartsWith("0123456789abcdef", text)
+        Assert.Contains("chars clipped", text)
+        Assert.InRange(text.Length, 20000, 20100)
+
+[<Fact>]
+let ``load_project refuses a ZeroCSharp.Sdk project`` () =
+    let dir = Path.Combine(Path.GetTempPath(), "fsi-mcp-tests", Guid.NewGuid().ToString("N"))
+    Directory.CreateDirectory dir |> ignore
+    File.WriteAllText(Path.Combine(dir, "Zero.fsproj"), "<Project Sdk=\"ZeroCSharp.Sdk/0.20.0\"></Project>\n")
+    use s = start ()
+    s.LoadProject dir |> failed |> has "zero_check"
+    for declaration in [ "<Sdk Name=\"ZeroCSharp.Sdk\" Version=\"0.20.0\" />"
+                         "<Import Project=\"Sdk.props\" Sdk=\"ZeroCSharp.Sdk/0.20.0\" />" ] do
+        File.WriteAllText(Path.Combine(dir, "Zero.fsproj"), $"<Project>{declaration}</Project>")
+        s.LoadProject dir |> failed |> has "zero_check"
+
+[<Fact>]
+let ``load_project accepts an ordinary project mentioning ZeroCSharp.Sdk`` () =
+    let dir = copyFixture "SampleLib"
+    let path = Path.Combine(dir, "SampleLib.fsproj")
+    let note = "<!-- ZeroCSharp.Sdk --><PropertyGroup><Description>ZeroCSharp.Sdk</Description></PropertyGroup>"
+    File.WriteAllText(path, File.ReadAllText(path).Replace("</Project>", note + "</Project>"))
+    use s = start ()
+    s.LoadProject dir |> ok |> has "SampleLib.Lib"
+
+// Put test-only MSBuild targets above the temporary project. A unique cache ensures
+// the server must capture the compiler arguments, even after another zero test.
+let zeroWithTargets (targets: string) =
+    let dir = Directory.CreateTempSubdirectory("fsi-mcp-zero-").FullName
+    File.WriteAllText(Path.Combine(dir, "Directory.Build.targets"), $"<Project>{targets}</Project>")
+    dir, (new Server(env = [ "FSIMCP_ZERO_CACHE", dir ])).Start()
+
+[<Fact>]
+let ``zero_run stops when the compiler exits without a diagnostic`` () =
+    let dir, server =
+        zeroWithTargets """<Target Name="UseBrokenCompiler" AfterTargets="CoreCompile">
+          <PropertyGroup>
+            <DotnetFscCompilerPath>$(MSBuildThisFileDirectory)broken.dll</DotnetFscCompilerPath>
+          </PropertyGroup>
+        </Target>"""
+    use s = server
+    File.WriteAllText(Path.Combine(dir, "broken.dll"), "not a compiler")
+    let r = s.Call("zero_run", {| code = "printfn \"no\""; allow_run = true |}) |> failed
+    has "zero compiler failed (exit" r
+    Assert.Equal(Text.Json.JsonValueKind.Null, r.Structured.Value.GetProperty("run").ValueKind)
+
+[<Fact>]
+let ``zero_run observes cancellation and the requested build timeout`` () =
+    let dir, server =
+        zeroWithTargets """<Target Name="FsiMcpSlowNative" BeforeTargets="CoreCompile" Condition="'$(DesignTimeBuild)' != 'true'">
+            <WriteLinesToFile File="$(MSBuildThisFileDirectory)building" Lines="started" />
+            <Exec Condition="'$(OS)' != 'Windows_NT'" Command="sleep 60" />
+            <Exec Condition="'$(OS)' == 'Windows_NT'" Command="powershell -NoProfile -Command Start-Sleep 60" />
+        </Target>"""
+    use s = server
+    let code = "printfn \"test\""
+    zeroCheck s code |> ok |> ignore
+    let args = {| code = code; allow_run = true; timeout_seconds = 45 |}
+    let id = s.Send("tools/call", {| name = "zero_run"; arguments = args |})
+    let started () = File.Exists(Path.Combine(dir, "building"))
+    Assert.True(Threading.SpinWait.SpinUntil(started, TimeSpan.FromSeconds 30.), "native build never started")
+    s.Notify("notifications/cancelled", {| requestId = id; reason = "stop build" |})
+    Server.ToToolResult(s.Await(id, "zero_run", TimeSpan.FromSeconds 10.)) |> failed |> has "cancelled"
+    s.Eval "6 * 7" |> ok |> has "val it: int = 42"
+    s.Call("zero_run", {| args with timeout_seconds = 5 |}) |> failed |> has "native zero build timed out after 5s"
