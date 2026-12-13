@@ -231,6 +231,17 @@ let private formatBytesPerCall (b: float) =
 /// Prefix of the bindings `measure` makes; `bindings` never lists them.
 let private measurePrefix = "__fsimcp_measure_"
 
+/// FSI API compatibility. `dotnet fsi` defines the `fsi` object (an InteractiveSession); a hosted
+/// FsiEvaluationSession does not, so scripts that use `fsi.CommandLineArgs` fail with FS0039. Every
+/// fresh session evaluates this shim before user code: it is part of the session, not a prelude a
+/// user has to #load.
+let private fsiCompat =
+    """module fsi =
+    /// Command line arguments of this session. An eval has no script or arguments of its own (the
+    /// worker's argv is the MCP server's, e.g. `dotnet FsiMcp.dll --worker`), so `[| "fsi" |]` is the
+    /// honest value, as `dotnet fsi` reports when it is started without a script.
+    let CommandLineArgs : string array = [| "fsi" |]"""
+
 type private Session(refs: string list, outCap: Capture, errCap: Capture) =
     let fsi =
         let argv =
@@ -238,6 +249,13 @@ type private Session(refs: string list, outCap: Capture, errCap: Capture) =
         let config = CompactConfig(FsiEvaluationSession.GetDefaultConfiguration())
         FsiEvaluationSession.Create(config, argv, new StringReader(""), outCap, errCap)
     do
+        outCap.Drain() |> ignore
+        errCap.Drain() |> ignore
+        // Every eval must see the same FSI surface: fail the session if the shim itself does not compile.
+        match fsi.EvalInteractionNonThrowing fsiCompat with
+        | Choice1Of2 _, diags when not (diags |> Array.exists (fun d -> d.Severity = FSharpDiagnosticSeverity.Error)) -> ()
+        | Choice1Of2 _, diags -> failwith ("fsi compatibility shim failed: " + formatDiagnostics diags)
+        | Choice2Of2 e, _ -> failwith ("fsi compatibility shim failed: " + formatException e)
         outCap.Drain() |> ignore
         errCap.Drain() |> ignore
     let mutable measures = 0

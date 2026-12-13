@@ -77,6 +77,30 @@ let ``output written by background threads arrives with the next call`` () =
     s.Eval "System.Threading.Tasks.Task.Run(fun () -> System.Threading.Thread.Sleep 100; printfn \"late line\") |> ignore" |> ok |> ignore
     s.Eval "System.Threading.Thread.Sleep 600\n1" |> ok |> has "late line"
 
+// ---------------------------------------------------------------- fsi compatibility
+
+[<Fact>]
+let ``fsi.CommandLineArgs is available in every eval`` () =
+    use s = start ()
+    s.Eval "fsi.CommandLineArgs" |> ok |> has "val it: string array = [|\"fsi\"|]"
+
+[<Fact>]
+let ``a loaded script can read fsi.CommandLineArgs`` () =
+    let dir = copyFixture "SampleLib"
+    let script = Path.Combine(dir, "args.fsx")
+    File.WriteAllText(script, "let loadedArgs = fsi.CommandLineArgs\n")
+    use s = start ()
+    s.Eval $"#load @\"{script}\"" |> ok |> ignore
+    s.Eval "Args.loadedArgs" |> ok |> has "val it: string array = [|\"fsi\"|]"
+
+[<Fact>]
+let ``the fsi shim leaves the other session bindings alone`` () =
+    use s = start ()
+    s.Call("bindings", (obj ())) |> ok |> has "it: unit"
+    s.Eval "let value = 41" |> ok |> has "val value: int"
+    s.Eval "value + 1" |> ok |> has "val it: int = 42"
+    s.Call("bindings", (obj ())) |> ok |> has "value: int"
+
 // ---------------------------------------------------------------- typecheck
 
 [<Fact>]
@@ -246,12 +270,17 @@ let ``load_project returns its references as structured content when asked`` () 
     Assert.DoesNotContain(refs, fun p -> p.Contains(Path.Combine(Path.GetTempPath(), "fsi-mcp") + string Path.DirectorySeparatorChar))
     Assert.True(File.Exists(r.Structured.Value.GetProperty("targetPath").GetString()))
 
+// On .NET 11 Logging.Abstractions belongs to the shared framework. These two tests
+// need the app-local copy shipped by the server, which is the .NET 10 scenario.
+let private loggingServer () =
+    (new Server(env = [ "DOTNET_ROLL_FORWARD", "Minor" ])).Start()
+
 [<Fact>]
 let ``load_project returns the project's own copy of a package the server also ships`` () =
     // The session runs the server's copy (one assembly per name in a process); an editor given that path
     // breaks when the tool is updated and its folder deleted. References are for editors: the package's.
     let dir = copyFixture "HostShadowLib"
-    use s = start ()
+    use s = loggingServer ()
     let r = s.Call("load_project", {| path = dir; return_references = true |}) |> ok
     let refs = [ for e in r.Structured.Value.GetProperty("references").EnumerateArray() -> e.GetString() ]
     let sep = string Path.DirectorySeparatorChar
@@ -266,7 +295,7 @@ let ``a project using a recent Microsoft.Extensions.Logging runs in the session`
     // The server ships Logging.Abstractions (a dependency of its profiler); the session runs the server's
     // copy, so it must be at least as recent as what current projects use.
     let dir = copyFixture "HostShadowLib"
-    use s = start ()
+    use s = loggingServer ()
     let r = s.LoadProject dir |> ok
     Assert.DoesNotContain("CONFLICT", r.Text)
     s.Eval "HostShadowLib.Lib.builderAssemblyMajor ()" |> ok |> has "val it: int = 10"
