@@ -166,8 +166,9 @@ very slow expressions (or many iterations of a slow one) need a larger `timeout_
 `zero_check` answers "would this compile for zero?" without a zero session. It keeps a throw-away
 `ZeroCSharp.Sdk` project in a cache folder and, once per pinned SDK, asks the SDK's design-time build for
 the exact F# compiler invocation of the zero03 managed phase (the first phase of a native target build,
-which references zerocore and `lib/`). Each snippet is written to that project and compiled by replaying
-the saved invocation in a child `fsc` process; the diagnostics are parsed and explained by named rules.
+which references zerocore and `lib/`). Setup compiles a minimal entry point so the SDK can inspect its IL.
+The checker then compiles each snippet in a child `fsc` process using the saved arguments and explains
+the diagnostics with named rules.
 
 The `ZeroTarget=dotnet` build is deliberately not the oracle: it compiles the same source against .NET's
 libraries, so reflection, `System.IO.DirectoryInfo` and other .NET-only code pass there while the zero03
@@ -182,6 +183,11 @@ SDK accepts (for example `ResizeArray`). It is not a second detector of zero com
 the host RID and runs the program once with a timeout, returning exit code, stdout, stderr and build
 warnings such as `ZERO007`. Arena lifetime, leaks and use-after-free are run-time facts; the SDK has no
 leak report, and `Arena.DebugChecks`/`Arena.GuardPages` are what make a bad access stop the program.
+
+`timeout_seconds` applies separately to each child process, including restore, compiler, native build
+and execution. It defaults to 60 seconds for `zero_check` and 30 for `zero_run`. Cancelling a request
+stops the active process tree. If the program times out, the result includes `timedOut: true` and the
+output captured so far. Each stream retains its first 20,000 characters and reports how many were omitted.
 
 ## Client configuration
 

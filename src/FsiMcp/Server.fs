@@ -266,8 +266,7 @@ type private Front(log: TextWriter) =
         newEnv |> Option.iter (fun e -> extraEnv <- e)
         let sw = Stopwatch.StartNew()
         let resolveForLoad (p: string) =
-            let text = try File.ReadAllText p with _ -> ""
-            if text.Contains("ZeroCSharp.Sdk", StringComparison.OrdinalIgnoreCase) then
+            if ZeroCheck.isZeroProject p then
                 Error $"'{p}' is a ZeroCSharp.Sdk project: it builds for zero's runtime, not for the F# Interactive session, so load_project cannot load it. Use zero_check to check zero F# snippets, or zero_run to build and run one natively."
             else
                 resolveProject p build configuration artifactsPath
@@ -589,8 +588,10 @@ let run () =
                 let out =
                     try
                         callTool name args cts.Token
-                    with e ->
-                        plain ($"internal error: {e}", true)
+                    with
+                    | :? OperationCanceledException when cts.IsCancellationRequested ->
+                        plain ($"{name} was cancelled.", true)
+                    | e -> plain ($"internal error: {e}", true)
                 inflight.TryRemove key |> ignore
                 log.WriteLine($"[fsi-mcp] {name} {sw.ElapsedMilliseconds} ms isError={out.IsError}")
                 send

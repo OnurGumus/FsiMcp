@@ -31,9 +31,8 @@ let ridRank (pathInPackage: string) =
         ridChain |> List.tryFindIndex (fun r -> String.Equals(r, rid, StringComparison.OrdinalIgnoreCase))
     else Some ridChain.Length
 
-/// Run a process to completion; when `ct` fires, its whole process tree is killed and
-/// OperationCanceledException is raised.
-let runProcessCancellable (file: string) (args: string list) (cwd: string) (ct: CancellationToken) =
+/// Child tools must not inherit the server's protocol streams.
+let internal toolStartInfo (file: string) (args: string list) (cwd: string) =
     let psi = ProcessStartInfo(file)
     psi.WorkingDirectory <- cwd
     psi.UseShellExecute <- false
@@ -47,7 +46,12 @@ let runProcessCancellable (file: string) (args: string list) (cwd: string) (ct: 
     // the pipes open, so reading them to the end would wait until the idle node exits.
     psi.Environment.Remove "MSBUILDENSURESTDOUTFORTASKPROCESSES" |> ignore
     for a in args do psi.ArgumentList.Add a
-    use p = Process.Start psi
+    psi
+
+/// Run a process to completion; when `ct` fires, its whole process tree is killed and
+/// OperationCanceledException is raised.
+let runProcessCancellable (file: string) (args: string list) (cwd: string) (ct: CancellationToken) =
+    use p = Process.Start(toolStartInfo file args cwd)
     p.StandardInput.Close()
     let out = p.StandardOutput.ReadToEndAsync()
     let err = p.StandardError.ReadToEndAsync()

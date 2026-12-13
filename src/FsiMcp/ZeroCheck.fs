@@ -8,11 +8,11 @@ module FsiMcp.ZeroCheck
 open System
 open System.Diagnostics
 open System.IO
-open System.Runtime.InteropServices
 open System.Text
 open System.Text.Json
 open System.Text.RegularExpressions
 open System.Threading
+open System.Xml.Linq
 open FsiMcp.ProjectResolver
 open FsiMcp.Text
 
@@ -25,15 +25,24 @@ let sdkVersion () =
     | null | "" -> defaultSdkVersion
     | v -> v.Trim()
 
-/// The RID the machine can build for. The zero03 managed compile is the same for every native target;
-/// the host's is the one that is always buildable.
-let hostRid () =
-    let os =
-        if OperatingSystem.IsWindows() then "win"
-        elif OperatingSystem.IsMacOS() then "osx"
-        else "linux"
-    let arch = RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant()
-    $"{os}-{arch}"
+/// Recognise the three MSBuild SDK declaration forms, ignoring comments and property values.
+let isZeroProject (path: string) =
+    let declaresZero (element: XElement) name =
+        match element.Attribute(XName.Get name) with
+        | null -> false
+        | attr ->
+            attr.Value.Split(';')
+            |> Array.exists (fun sdk ->
+                sdk.Split('/').[0].Trim().Equals("ZeroCSharp.Sdk", StringComparison.OrdinalIgnoreCase))
+    try
+        let project = (XDocument.Load path).Root
+        let ns = project.Name.Namespace
+        declaresZero project "Sdk"
+        || (project.Elements(ns + "Sdk") |> Seq.exists (fun sdk -> declaresZero sdk "Name"))
+        || (project.Descendants(ns + "Import") |> Seq.exists (fun imp -> declaresZero imp "Sdk"))
+    with
+    // Let the normal project resolver report missing or invalid project files.
+    | :? IOException | :? UnauthorizedAccessException | :? System.Xml.XmlException -> false
 
 type ZeroDiagnostic =
     { [<System.Text.Json.Serialization.JsonPropertyName "path">] Path: string
@@ -215,66 +224,42 @@ let private colOf (code: string) (pos: int) =
     | -1 -> pos + 1
     | i -> pos - i
 
-/// Brace contexts: a `{` opened right after async/task/arena keeps that name.
-let private braceContexts (tokens: Token list) =
-    let stack = ResizeArray<string>()
-    let contexts = Collections.Generic.Dictionary<int, string list>()
-    let mutable lastWord = ""
-    for t in tokens do
+/// Pair each handler with its own try. A match also consumes a with, and a brace
+/// starts a separate scope (including the "with" of a record update).
+let private tryWithOutsideAsync (code: string) : ZeroDiagnostic list =
+    let scopes = Collections.Generic.Stack<Token list * bool>()
+    let mutable pending: Token list = []
+    let mutable inAsync = false
+    let mutable previous = ""
+    let warnings = ResizeArray<ZeroDiagnostic>()
+    for t in tokenize code do
         match t.Text with
         | "{" ->
-            let ctx =
-                match lastWord with
-                | "async" | "task" | "arena" -> lastWord
-                | _ -> "other"
-            stack.Add ctx
-            lastWord <- ""
-        | "}" ->
-            if stack.Count > 0 then stack.RemoveAt(stack.Count - 1)
-            lastWord <- ""
-        | "(" | ")" -> lastWord <- ""
-        | w when Char.IsLetter(w[0]) -> lastWord <- w
-        | _ -> lastWord <- ""
-        contexts[t.Pos] <- List.ofSeq stack
-    contexts
-
-/// `try ... with` outside async/task: the compiler accepts it, but a raised exception ends a zero
-/// program (there is no handler). `try ... finally` is fine.
-let private tryWithOutsideAsync (code: string) : ZeroDiagnostic list =
-    let tokens = tokenize code
-    let contexts = braceContexts tokens
-    let contextAt pos =
-        match contexts.TryGetValue pos with
-        | true, c -> c
-        | _ -> []
-    let warnings = ResizeArray<ZeroDiagnostic>()
-    let arr = List.toArray tokens
-    for i in 0 .. arr.Length - 1 do
-        if arr[i].Text = "try" then
-            let depth = (contextAt arr[i].Pos).Length
-            let mutable j = i + 1
-            let mutable stop = false
-            let mutable hasWith = false
-            while j < arr.Length && not stop do
-                let t = arr[j]
-                let d = (contextAt t.Pos).Length
-                if t.Text = "}" && d < depth then stop <- true
-                elif d = depth && t.Text = "with" then
-                    hasWith <- true
-                    stop <- true
-                elif d = depth && t.Text = "finally" then stop <- true
-                j <- j + 1
-            let inAsyncOrTask = contextAt arr[i].Pos |> List.exists (fun c -> c = "async" || c = "task")
-            if hasWith && not inAsyncOrTask then
-                warnings.Add
-                    { Path = ""
-                      Line = lineOf code arr[i].Pos
-                      Column = colOf code arr[i].Pos
-                      Severity = "warning"
-                      Code = "ZERO-LINT"
-                      Message = "try ... with outside async or task: zero has no exception handler there, so a raised exception ends the program."
-                      Rule = "zero.catch.sync"
-                      Explanation = "Use try ... finally (which works), run the code in async { } or task { }, or get the error back with Catch.result." }
+            scopes.Push(pending, inAsync)
+            pending <- []
+            inAsync <- inAsync || previous = "async" || previous = "task"
+        | "}" when scopes.Count > 0 ->
+            let outer, wasAsync = scopes.Pop()
+            pending <- outer
+            inAsync <- wasAsync
+        | "try" | "match" -> pending <- t :: pending
+        | "with" | "finally" ->
+            match pending with
+            | opener :: rest ->
+                pending <- rest
+                if opener.Text = "try" && t.Text = "with" && not inAsync then
+                    warnings.Add
+                        { Path = ""
+                          Line = lineOf code opener.Pos
+                          Column = colOf code opener.Pos
+                          Severity = "warning"
+                          Code = "ZERO-LINT"
+                          Message = "try ... with outside async or task: zero has no exception handler there, so a raised exception ends the program."
+                          Rule = "zero.catch.sync"
+                          Explanation = "Use try ... finally, run the code in async { } or task { }, or get the error back with Catch.result." }
+            | [] -> ()
+        | _ -> ()
+        previous <- t.Text
     List.ofSeq warnings
 
 /// `arena` scope bodies: a value made in the scope stored into something declared outside it (a ref
@@ -391,20 +376,54 @@ let private majorMinorPatch (v: string) =
     | true, x -> x
     | _ -> Version(0, 0)
 
-let private runTimed (file: string) (args: string list) (cwd: string) (seconds: int) =
-    use cts = new CancellationTokenSource(TimeSpan.FromSeconds(float seconds))
-    try
-        let code, out, err = runProcessCancellable file args cwd cts.Token
-        code, out, err, false
-    with :? OperationCanceledException ->
-        -1, "", $"timed out after {seconds}s", true
+/// Drain continuously so neither pipe blocks the child. Keep only a bounded prefix
+/// and report how much was dropped, even if the program never writes a newline.
+let private drain (reader: StreamReader) (limit: int) (ct: CancellationToken) =
+    task {
+        do! System.Threading.Tasks.Task.Yield()
+        let buffer = Array.zeroCreate<char> 4096
+        let output = StringBuilder()
+        let mutable total = 0L
+        let mutable reading = true
+        try
+            while reading do
+                let! n = reader.ReadAsync(buffer.AsMemory(), ct)
+                reading <- n > 0
+                total <- total + int64 n
+                output.Append(buffer, 0, min n (limit - output.Length)) |> ignore
+        with :? OperationCanceledException when ct.IsCancellationRequested -> ()
+        let skipped = total - int64 output.Length
+        if skipped > 0L then output.Append($"\n... [{skipped} chars clipped] ...") |> ignore
+        return output.ToString()
+    }
+
+let private runTimed (ct: CancellationToken) (seconds: int) limit file args cwd =
+    ct.ThrowIfCancellationRequested()
+    use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(float seconds))
+    use stop = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token)
+    use pipes = new CancellationTokenSource()
+    use p = Process.Start(toolStartInfo file args cwd)
+    p.StandardInput.Close()
+    use registration = stop.Token.Register(fun () ->
+        try p.Kill(true) with _ -> ()
+        // Drain any remaining output, even on timeout. A descendant may still hold a pipe.
+        pipes.CancelAfter(1000))
+    let stdout = drain p.StandardOutput limit pipes.Token
+    let stderr = drain p.StandardError limit pipes.Token
+    p.WaitForExit()
+    let out, err = stdout.GetAwaiter().GetResult(), stderr.GetAwaiter().GetResult()
+    ct.ThrowIfCancellationRequested()
+    if timeout.IsCancellationRequested then
+        -1, out, err + $"\nTimed out after {seconds}s.", true
+    else
+        p.ExitCode, out, err, false
 
 /// A cached throw-away zero project. The F# compiler arguments are captured once (per pinned SDK) from
 /// the SDK's own design-time build, then replayed for each snippet.
 type Checker() =
     let version = sdkVersion ()
     let versionParsed = majorMinorPatch version
-    let rid = hostRid ()
+    let rid = ridChain.Head
     let cacheRoot =
         match Environment.GetEnvironmentVariable "FSIMCP_ZERO_CACHE" with
         | null | "" -> Path.Combine(Path.GetTempPath(), "fsimcp-zero")
@@ -412,7 +431,7 @@ type Checker() =
     let workDir = Path.Combine(cacheRoot, version, $"work-{Environment.ProcessId}-{Guid.NewGuid():N}")
     let projectFile = Path.Combine(workDir, "ZeroCheck.fsproj")
     let sourceFile = Path.Combine(workDir, "Program.fs")
-    let mutable prepared: Result<string[] * string, string> option = None
+    let mutable prepared: (string[] * string) option = None
     // The captured invocation is the SDK pin's, not this process's: cache it on disk so a later server
     // starts warm. The stamp is the compiler binary (the SDK's own F# compiler) and the pin.
     let cacheFile = Path.Combine(cacheRoot, version, $"fsc-args-{rid}.json")
@@ -431,7 +450,7 @@ type Checker() =
 </Project>
 """
         )
-        File.WriteAllText(sourceFile, "module Program\n")
+        File.WriteAllText(sourceFile, "module Program\n[<EntryPoint>]\nlet main _ = 0\n")
 
     /// The fsc the SDK builds with: the design-time run's property, else the newest SDK's.
     let locateFsc (captured: string option) =
@@ -483,71 +502,71 @@ type Checker() =
             File.WriteAllText(cacheFile, JsonSerializer.Serialize {| stamp = stamp fsc; fsc = fsc; args = args |})
         with _ -> ()
 
-    let capture () =
-        template ()
-        let restoreCode, restoreOut, restoreErr, restoreTimed = runTimed "dotnet" [ "restore"; projectFile ] workDir 300
-        if restoreTimed || restoreCode <> 0 then
-            let detail = clip 4000 (restoreOut + "\n" + restoreErr)
-            Error $"Could not restore ZeroCSharp.Sdk {version} for the zero check project (dotnet restore exit {restoreCode}).\n{detail}"
-        else
-            let args =
-                [ "msbuild"; projectFile
-                  "-t:ResolveAssemblyReferencesDesignTime;ResolveProjectReferencesDesignTime;ResolvePackageDependenciesDesignTime;FindReferenceAssembliesForReferences;CoreCompile"
-                  "-p:Configuration=Debug"; $"-p:ZeroTarget={rid}"
-                  "-p:ProvideCommandLineArgs=true"; "-p:SkipCompilerExecution=true"; "-p:DesignTimeBuild=true"
-                  "-p:NonExistentFile=__fsimcp_never__"; "-nologo"
-                  "-getItem:FscCommandLineArgs"; "-getProperty:DotnetFscCompilerPath" ]
-            let _, out, err, _ = runTimed "dotnet" args workDir 300
-            let jsonStart = out.IndexOf('{')
-            if jsonStart < 0 then
-                let detail = clip 4000 (out + "\n" + err)
-                Error $"The zero SDK's design-time build returned no compiler arguments.\n{detail}"
-            else
-                try
-                    use doc = JsonDocument.Parse(out.Substring jsonStart)
-                    let root = doc.RootElement
-                    let items =
-                        match root.TryGetProperty "Items" with
-                        | true, i -> i
-                        | _ -> failwith "no Items"
-                    let fscArgs =
-                        match items.TryGetProperty "FscCommandLineArgs" with
-                        | true, a -> [ for i in a.EnumerateArray() -> str i "Identity" ]
-                        | _ -> []
-                    let fscProp =
-                        match root.TryGetProperty "Properties" with
-                        | true, p -> str p "DotnetFscCompilerPath"
-                        | _ -> ""
-                    let fscProp = fscProp.Trim().Trim('"')
-                    let fsc = locateFsc (if fscProp = "" then None else Some fscProp)
-                    if fscArgs |> List.exists (fun a -> a = "--reflectionfree") && fscArgs |> List.exists (fun a -> a.StartsWith "-r:") then
-                        // The source is the one file we rewrite; keep every other argument as the SDK made it.
-                        let args = fscArgs |> List.map (fun a -> if not (a.StartsWith "-") && a.EndsWith ".fs" then "Program.fs" else a) |> Array.ofList
-                        saveCache args fsc
-                        Ok(args, fsc)
-                    else
-                        Error "The zero03 compiler arguments were incomplete (no --reflectionfree or no references)."
-                with e ->
-                    Error $"Could not read the zero SDK's compiler arguments: {e.Message}"
+    let runDotnet ct seconds args =
+        // MSBuild's design-time JSON is much larger than a native program's output budget.
+        runTimed ct seconds 1048576 "dotnet" args workDir
 
-    let ensure () =
+    let capture ct seconds =
+        // ZeroFSharpCheck reads the generated IL after CoreCompile even for design-time builds.
+        // Compile just the empty template so we can require a successful MSBuild exit.
+        let args =
+            [ "msbuild"; projectFile
+              "-t:PrepareForBuild;ResolveAssemblyReferencesDesignTime;ResolveProjectReferencesDesignTime;ResolvePackageDependenciesDesignTime;FindReferenceAssembliesForReferences;CoreCompile"
+              "-p:Configuration=Debug"; $"-p:ZeroTarget={rid}"
+              "-p:ProvideCommandLineArgs=true"; "-p:SkipCompilerExecution=false"; "-p:DesignTimeBuild=true"
+              "-p:NonExistentFile=__fsimcp_never__"; "-nologo"
+              "-getItem:FscCommandLineArgs"; "-getProperty:DotnetFscCompilerPath" ]
+        let exitCode, out, err, timedOut = runDotnet ct seconds args
+        let jsonStart = out.IndexOf('{')
+        if timedOut || exitCode <> 0 || jsonStart < 0 then
+            let detail = clip 4000 (msbuildErrors out err)
+            Error $"The zero SDK's design-time build failed to provide compiler arguments (exit {exitCode}).\n{detail}"
+        else
+            try
+                use doc = JsonDocument.Parse(out.Substring jsonStart)
+                let root = doc.RootElement
+                let items =
+                    match root.TryGetProperty "Items" with
+                    | true, i -> i
+                    | _ -> failwith "no Items"
+                let fscArgs =
+                    match items.TryGetProperty "FscCommandLineArgs" with
+                    | true, a -> [ for i in a.EnumerateArray() -> str i "Identity" ]
+                    | _ -> []
+                let fscProp =
+                    match root.TryGetProperty "Properties" with
+                    | true, p -> str p "DotnetFscCompilerPath"
+                    | _ -> ""
+                let fscProp = fscProp.Trim().Trim('"')
+                let fsc = locateFsc (if fscProp = "" then None else Some fscProp)
+                if fscArgs |> List.exists (fun a -> a = "--reflectionfree") && fscArgs |> List.exists (fun a -> a.StartsWith "-r:") then
+                    // The source is the one file we rewrite; keep every other argument as the SDK made it.
+                    let args = fscArgs |> List.map (fun a -> if not (a.StartsWith "-") && a.EndsWith ".fs" then "Program.fs" else a) |> Array.ofList
+                    saveCache args fsc
+                    Ok(args, fsc)
+                else
+                    Error "The zero03 compiler arguments were incomplete (no --reflectionfree or no references)."
+            with e ->
+                Error $"Could not read the zero SDK's compiler arguments: {e.Message}"
+
+    let ensure ct seconds =
         match prepared with
-        | Some r -> r
+        | Some cached -> Ok cached
         | None ->
-            let r =
-                match tryCached () with
-                | Some cached ->
-                    // The cached arguments skip the design-time run, not the project: zero_run builds
-                    // it, so it must exist and be restored.
-                    template ()
-                    let restoreCode, restoreOut, restoreErr, restoreTimed = runTimed "dotnet" [ "restore"; projectFile ] workDir 300
-                    if not restoreTimed && restoreCode = 0 then Ok cached
-                    else
-                        let detail = clip 4000 (restoreOut + "\n" + restoreErr)
-                        Error $"Could not restore ZeroCSharp.Sdk {version} for the zero check project (dotnet restore exit {restoreCode}).\n{detail}"
-                | None -> capture ()
-            prepared <- Some r
-            r
+            // Always restore the fresh project for native runs. Cache only successful setup
+            // so a cancelled, timed-out or failed restore can be retried in the same session.
+            template ()
+            let exitCode, out, err, timedOut = runDotnet ct seconds [ "restore"; projectFile ]
+            if timedOut || exitCode <> 0 then
+                let detail = clip 4000 (out + "\n" + err)
+                Error $"Could not restore ZeroCSharp.Sdk {version} for the zero check project (dotnet restore exit {exitCode}).\n{detail}"
+            else
+                let result =
+                    match tryCached () with
+                    | Some cached -> Ok cached
+                    | None -> capture ct seconds
+                prepared <- Result.toOption result
+                result
 
     let outputDir (args: string[]) =
         args
@@ -575,18 +594,25 @@ type Checker() =
     /// Check a snippet with the captured zero03 compiler invocation.
     member _.Check(code: string, timeoutSeconds: int, ct: CancellationToken) : ZeroResult =
         let sw = Stopwatch.StartNew()
-        try
-            match ensure () with
-            | Error e -> finish "zero03-managed-fsc" sw [] (Some e)
-            | Ok(args, fsc) ->
-                File.WriteAllText(sourceFile, code)
-                outputDir args |> Option.iter (Directory.CreateDirectory >> ignore)
-                ct.ThrowIfCancellationRequested()
-                let code, out, err, timedOut = runTimed "dotnet" (fsc :: List.ofArray args) workDir timeoutSeconds
-                let raw = parseDiagnostics (out + "\n" + err)
-                let error = if timedOut then Some $"The zero compiler did not finish within {timeoutSeconds}s." else None
-                finish "zero03-managed-fsc" sw raw error
-        with :? OperationCanceledException -> finish "zero03-managed-fsc" sw [] (Some "zero_check was cancelled.")
+        ct.ThrowIfCancellationRequested()
+        let setup =
+            if timeoutSeconds < 1 || timeoutSeconds > 4294967 then
+                Error "timeout_seconds must be between 1 and 4294967."
+            else ensure ct timeoutSeconds
+        match setup with
+        | Error e -> finish "zero03-managed-fsc" sw [] (Some e)
+        | Ok(args, fsc) ->
+            File.WriteAllText(sourceFile, code)
+            outputDir args |> Option.iter (Directory.CreateDirectory >> ignore)
+            let exitCode, out, err, timedOut = runDotnet ct timeoutSeconds (fsc :: List.ofArray args)
+            let output = out + "\n" + err
+            let raw = parseDiagnostics output
+            let error =
+                if timedOut then Some $"The zero compiler did not finish within {timeoutSeconds}s."
+                elif exitCode <> 0 && not (raw |> List.exists (fun d -> d.Severity = "error")) then
+                    Some $"The zero compiler failed (exit {exitCode}).\n{clip 4000 (output.Trim())}"
+                else None
+            finish "zero03-managed-fsc" sw raw error
 
     /// Opt-in execution: build the zero project natively and run it. The check runs first, so compiler
     /// errors come back without a build.
@@ -595,39 +621,39 @@ type Checker() =
         if checkedResult.Errors > 0 || not (isNull checkedResult.Error) then checkedResult
         else
             let sw = Stopwatch.StartNew()
-            let buildCode, buildOut, buildErr, buildTimed = runTimed "dotnet" [ "build"; projectFile; $"-p:ZeroTarget={rid}"; "--no-restore"; "-v:minimal" ] workDir 300
-            let buildRaw = parseDiagnostics (buildOut + "\n" + buildErr)
-            if buildTimed || buildCode <> 0 then
+            let buildArgs = [ "build"; projectFile; $"-p:ZeroTarget={rid}"; "--no-restore"; "-v:minimal" ]
+            let buildCode, buildOut, buildErr, buildTimed = runDotnet ct timeoutSeconds buildArgs
+            let buildOutput = buildOut + "\n" + buildErr
+            let buildRaw = parseDiagnostics buildOutput |> List.distinct
+            let result error run =
                 { checkedResult with
                     ElapsedMs = checkedResult.ElapsedMs + sw.Elapsed.TotalMilliseconds
                     Diagnostics = checkedResult.Diagnostics @ (buildRaw |> List.map explain)
                     Errors = checkedResult.Errors + (buildRaw |> List.filter (fun d -> d.Severity = "error") |> List.length)
                     Warnings = checkedResult.Warnings + (buildRaw |> List.filter (fun d -> d.Severity = "warning") |> List.length)
-                    Error = box $"The native zero build failed (dotnet build exit {buildCode})." }
+                    Error = error
+                    Run = run }
+            if buildTimed then
+                result $"The native zero build timed out after {timeoutSeconds}s.\n{clip 4000 buildOutput}" null
+            elif buildCode <> 0 then
+                result $"The native zero build failed (dotnet build exit {buildCode}).\n{clip 4000 buildOutput}" null
             else
+                let name = if OperatingSystem.IsWindows() then "ZeroCheck.exe" else "ZeroCheck"
                 let candidates =
-                    [ Path.Combine(workDir, "bin", "Debug", "zero03", rid, "ZeroCheck")
-                      Path.Combine(workDir, "bin", "Debug", "zero03", "ZeroCheck") ]
+                    [ Path.Combine(workDir, "bin", "Debug", "zero03", rid, name)
+                      Path.Combine(workDir, "bin", "Debug", "zero03", name) ]
                 match candidates |> List.tryFind File.Exists with
                 | None ->
                     let looked = String.Join(", ", candidates)
-                    { checkedResult with
-                        ElapsedMs = checkedResult.ElapsedMs + sw.Elapsed.TotalMilliseconds
-                        Diagnostics = checkedResult.Diagnostics @ (buildRaw |> List.map explain)
-                        Error = box $"The native zero build succeeded but no program was found (looked for {looked})." }
+                    result $"The native zero build succeeded but no program was found (looked for {looked})." null
                 | Some native ->
-                    let runCode, runOut, runErr, runTimed = runTimed native [] workDir (max 1 timeoutSeconds)
-                    { checkedResult with
-                        ElapsedMs = checkedResult.ElapsedMs + sw.Elapsed.TotalMilliseconds
-                        Diagnostics = checkedResult.Diagnostics @ (buildRaw |> List.map explain)
-                        Warnings = checkedResult.Warnings + (buildRaw |> List.filter (fun d -> d.Severity = "warning") |> List.length)
-                        Run =
-                            box
-                                { ExitCode = runCode
-                                  Stdout = clip 20000 runOut
-                                  Stderr = clip 20000 runErr
-                                  TimedOut = runTimed
-                                  NativePath = native } }
+                    let exitCode, stdout, stderr, timedOut = runTimed ct timeoutSeconds 20000 native [] workDir
+                    result null
+                        { ExitCode = exitCode
+                          Stdout = stdout
+                          Stderr = stderr
+                          TimedOut = timedOut
+                          NativePath = native }
 
     interface IDisposable with
         member _.Dispose() =
