@@ -82,8 +82,7 @@ let ``output written by background threads arrives with the next call`` () =
 [<Fact>]
 let ``fsi.CommandLineArgs is available in every eval`` () =
     use s = start ()
-    let r = s.Eval "fsi.CommandLineArgs" |> ok
-    has "val it: string array" r
+    s.Eval "fsi.CommandLineArgs" |> ok |> has "val it: string array = [|\"fsi\"|]"
 
 [<Fact>]
 let ``a loaded script can read fsi.CommandLineArgs`` () =
@@ -92,7 +91,7 @@ let ``a loaded script can read fsi.CommandLineArgs`` () =
     File.WriteAllText(script, "let loadedArgs = fsi.CommandLineArgs\n")
     use s = start ()
     s.Eval $"#load @\"{script}\"" |> ok |> ignore
-    s.Eval "Args.loadedArgs" |> ok |> has "val it: string array"
+    s.Eval "Args.loadedArgs" |> ok |> has "val it: string array = [|\"fsi\"|]"
 
 [<Fact>]
 let ``the fsi shim leaves the other session bindings alone`` () =
