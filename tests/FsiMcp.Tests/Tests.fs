@@ -246,12 +246,17 @@ let ``load_project returns its references as structured content when asked`` () 
     Assert.DoesNotContain(refs, fun p -> p.Contains(Path.Combine(Path.GetTempPath(), "fsi-mcp") + string Path.DirectorySeparatorChar))
     Assert.True(File.Exists(r.Structured.Value.GetProperty("targetPath").GetString()))
 
+// On .NET 11 Logging.Abstractions belongs to the shared framework. These two tests
+// need the app-local copy shipped by the server, which is the .NET 10 scenario.
+let private loggingServer () =
+    (new Server(env = [ "DOTNET_ROLL_FORWARD", "Minor" ])).Start()
+
 [<Fact>]
 let ``load_project returns the project's own copy of a package the server also ships`` () =
     // The session runs the server's copy (one assembly per name in a process); an editor given that path
     // breaks when the tool is updated and its folder deleted. References are for editors: the package's.
     let dir = copyFixture "HostShadowLib"
-    use s = start ()
+    use s = loggingServer ()
     let r = s.Call("load_project", {| path = dir; return_references = true |}) |> ok
     let refs = [ for e in r.Structured.Value.GetProperty("references").EnumerateArray() -> e.GetString() ]
     let sep = string Path.DirectorySeparatorChar
@@ -266,7 +271,7 @@ let ``a project using a recent Microsoft.Extensions.Logging runs in the session`
     // The server ships Logging.Abstractions (a dependency of its profiler); the session runs the server's
     // copy, so it must be at least as recent as what current projects use.
     let dir = copyFixture "HostShadowLib"
-    use s = start ()
+    use s = loggingServer ()
     let r = s.LoadProject dir |> ok
     Assert.DoesNotContain("CONFLICT", r.Text)
     s.Eval "HostShadowLib.Lib.builderAssemblyMajor ()" |> ok |> has "val it: int = 10"
