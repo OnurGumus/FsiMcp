@@ -19,7 +19,7 @@ Options:
 [<EntryPoint>]
 let main argv =
     match argv with
-    | [| "--worker" |] -> Worker.run ()
+    | [| "--worker"; replyHandle |] -> Worker.run replyHandle
     | [| "--version" |] ->
         printfn "%s" Server.version
         0

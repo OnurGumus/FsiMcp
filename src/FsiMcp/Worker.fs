@@ -1,5 +1,5 @@
 /// The worker process (`fsi-mcp --worker`): hosts one FsiEvaluationSession and answers JSON-lines requests
-/// from the server on stdin/stdout. It is disposable: the server replaces it on load_project/reset and kills
+/// from the server on stdin, replying on an inherited pipe. It is disposable: the server replaces it on load_project/reset and kills
 /// it on timeout, which is the only reliable way to unload assemblies or stop runaway code in .NET.
 module FsiMcp.Worker
 
@@ -533,8 +533,9 @@ type private Session(refs: string list, outCap: Capture, errCap: Capture) =
 
 /// Worker entry point. Requests: {op: init, refs, native, prelude} | {op: eval, code} | {op: typecheck, code}
 /// | {op: bindings} | {op: measure, expr, iterations}; every reply is {text, isError}, some with extra fields.
-let run () =
-    let protocolOut = new StreamWriter(Console.OpenStandardOutput(), UTF8Encoding(false))
+let run (replyHandle: string) =
+    use pipe = new Pipes.AnonymousPipeClientStream(Pipes.PipeDirection.Out, replyHandle)
+    use protocolOut = new StreamWriter(pipe, UTF8Encoding(false))
     let protocolIn = new StreamReader(Console.OpenStandardInput(), UTF8Encoding(false))
     let outCap = new Capture()
     let errCap = new Capture()

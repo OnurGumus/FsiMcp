@@ -50,8 +50,8 @@ Prefer not to install? `dnx FsiMcp --yes` runs it straight from NuGet.
 | | |
 | --- | --- |
 | `load_project` | build a project and start a session with it loaded |
-| `eval` | run F#; state persists between calls |
-| `typecheck` | check code against the session without running it |
+| `eval` | run F# with persistent state, or pass `scratch: true` for a single isolated run |
+| `typecheck` | check against the session or append code in memory to a project file |
 | `check_project` | type-check the project, with edited files in memory, without building it (referenced F# projects are checked from their sources, so one that doesn't compile yet doesn't stop the check) |
 | `reset` | fresh session, same project |
 | `profile` | run F# like `eval` and report where the CPU time or the allocations went |
@@ -59,6 +59,21 @@ Prefer not to install? `dnx FsiMcp --yes` runs it straight from NuGet.
 | `measure` | time and allocations per call of an expression |
 | `zero_check` | check F# against zero's compile-time subset, with named rules (never runs it) |
 | `zero_run` | opt-in: build the snippet natively with the zero SDK and run it once |
+
+## Checking a test before adding it
+
+Pass `project`, `file` and `code` to `typecheck` to check the snippet at the end of a compiled
+`.fs` file. The checker uses the saved source, including private helpers in scope there, and returns
+project diagnostics. No snippet runs and no source is written. Keep the indentation the file needs.
+
+To use public test types and packages in FSI, load the test project that references the application.
+Loading builds the project without running the tests. Session calls warn when a tracked source is newer
+than the loaded build. Only `load_project` refreshes it.
+
+`eval` with `scratch: true` starts a temporary worker with the same references and environment,
+without replaying the prelude or sharing live bindings. The timeout includes startup (30 seconds by
+default, 120 maximum). Cancellation, failure and timeout leave the original session intact. Output is
+clipped. Code can still access files, networks and other external resources.
 
 ## Zero mode
 

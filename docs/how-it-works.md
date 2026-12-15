@@ -7,12 +7,16 @@ FSharp.Compiler.Service. .NET cannot unload assemblies from the default load con
 thread, so an in-process host would keep running the *old* dll after a rebuild and could hang forever on
 `while true do ()`. Replacing the worker solves both, in about a second.
 
+The worker reads requests from stdin and sends replies through an inherited anonymous pipe.
+The server continuously drains and discards raw worker stdout, including native logs and direct
+`Console.OpenStandardOutput()` writes. Normal `Console.Out` and `Console.Error` output is captured.
+
 ## Loading a project
 
 `load_project` asks MSBuild for the runtime closure instead of rewriting reference-assembly paths:
 
 ```
-dotnet msbuild <project> -restore -t:Build -getProperty:TargetPath -getItem:ReferencePath
+dotnet msbuild <project> -restore -t:Build -getProperty:TargetPath -getItem:ReferencePath -getItem:Compile
     -getItem:ReferenceCopyLocalPaths -getItem:RuntimeCopyLocalItems
     -getItem:RuntimeTargetsCopyLocalItems -getItem:NativeCopyLocalItems
 ```
@@ -32,6 +36,10 @@ hard-coded TFMs and machine paths) tend to break:
 
 A failed build returns only the compiler errors and keeps the current session running.
 
+Freshness compares the loaded assembly timestamp with the project file, MSBuild Compile items and
+local source paths found in referenced projects’ portable PDBs. Missing inputs also trigger a warning.
+This check cannot detect unsaved changes, preserved timestamps or references without local source paths.
+
 ## Output for an LLM
 
 - `let` bindings echo only their type (`val x: T`); evaluate an expression to see a value.
@@ -42,7 +50,7 @@ A failed build returns only the compiler errors and keeps the current session ru
   agent is told that bindings were lost.
 - `check_project` results also carry `structuredContent` for clients that read it: its `diagnostics` (path,
   line, column, severity, code, message). `load_project` adds `structuredContent` with its `references` and
-  `targetPath` only when called with `return_references: true`; otherwise its result is text only, as in 0.2.0.
+  `targetPath`, `sources` and `buildTimeMs` only when called with `return_references: true`; otherwise its result is text only, as in 0.2.0.
   The `references` are for an editor: the project's own build and package files, also for an assembly the
   session runs from this tool's own copy (whose folder a tool update deletes).
   `eval` does the same with `return_structured: true` (its outcome and cost: `ok`, `restarted`, `stats`;

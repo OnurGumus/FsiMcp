@@ -7,6 +7,7 @@ open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Diagnostics
 open System.IO
+open System.IO.Pipes
 open System.Reflection
 open System.Text
 open System.Text.Json
@@ -29,31 +30,44 @@ let private selfCommand () =
     else pp, [ "--worker" ]
 
 type private WorkerProc(cwd: string, log: TextWriter, env: (string * string) list) =
+    // Native libraries and Console.OpenStandardOutput bypass Console.SetOut. Only the
+    // worker's protocol writer gets the write end of this pipe.
+    let pipe = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.Inheritable)
     let p =
         let exe, args = selfCommand ()
         let psi = ProcessStartInfo(exe)
         for a in args do psi.ArgumentList.Add a
+        psi.ArgumentList.Add(pipe.GetClientHandleAsString())
         psi.UseShellExecute <- false
         psi.RedirectStandardInput <- true
         psi.RedirectStandardOutput <- true
         psi.RedirectStandardError <- true
         psi.StandardInputEncoding <- UTF8Encoding(false)
-        psi.StandardOutputEncoding <- UTF8Encoding(false)
         psi.WorkingDirectory <- cwd
         for k, v in env do
             psi.Environment[k] <- v
-        Process.Start psi
+        try
+            let child = Process.Start psi
+            pipe.DisposeLocalCopyOfClientHandle()
+            child
+        with _ ->
+            pipe.Dispose()
+            reraise()
+    let replies = new StreamReader(pipe, UTF8Encoding(false))
     // Only fatal runtime messages (e.g. "Stack overflow." + the repeating frame) reach the worker's real stderr.
     let crash = ResizeArray<string>()
     do
+        // Drain even unterminated or binary output without buffering it in memory.
+        p.StandardOutput.BaseStream.CopyToAsync(Stream.Null) |> ignore
+        let stderr = p.StandardError
         let t =
             Thread(
                 ThreadStart(fun () ->
-                    let mutable l = p.StandardError.ReadLine()
+                    let mutable l = stderr.ReadLine()
                     while not (isNull l) do
                         log.WriteLine("[worker] " + l)
                         lock crash (fun () -> if crash.Count < 8 then crash.Add l)
-                        l <- p.StandardError.ReadLine())
+                        l <- stderr.ReadLine())
             )
         t.IsBackground <- true
         t.Start()
@@ -65,7 +79,7 @@ type private WorkerProc(cwd: string, log: TextWriter, env: (string * string) lis
     /// Like Request, plus the reply's whole JSON object (None when the worker died without replying).
     member _.RequestRaw(msg: obj, timeout: TimeSpan, ct: CancellationToken) : (string * bool * JsonElement option) option =
         writeLine p.StandardInput msg
-        let read = p.StandardOutput.ReadLineAsync()
+        let read = replies.ReadLineAsync()
         if Task.WaitAny([| read :> Task; Task.Delay(timeout, ct) |]) <> 0 then None
         else
             match read.Result with
@@ -92,6 +106,8 @@ type private WorkerProc(cwd: string, log: TextWriter, env: (string * string) lis
             p.Kill(true)
             p.WaitForExit(5000) |> ignore // release file handles before the snapshot is deleted
         with _ -> ()
+        replies.Dispose()
+        p.Dispose()
 
 /// What a tool call returns: the text, the error flag, and optionally machine-readable `structuredContent`.
 type private ToolOutput = { Text: string; IsError: bool; Structured: obj option }
@@ -130,6 +146,7 @@ let private zeroOutput (r: ZeroCheck.ZeroResult) =
 type private Front(log: TextWriter) =
     let cwd = Environment.CurrentDirectory
     let mutable loaded: Resolved option = None
+    let mutable loadedWriteTime = DateTime.MinValue
     let mutable snapshotDir: string option = None
     let mutable worker: WorkerProc option = None
     // Remembered across load_project / reset / timeout restarts until changed.
@@ -152,14 +169,17 @@ type private Front(log: TextWriter) =
         worker |> Option.iter (fun w -> w.Kill())
         worker <- None
 
-    let spawn () : Result<string, string> =
-        kill ()
-        let w = WorkerProc(cwd, log, workerEnv ())
+    let initialization preludePath =
         let refs, native =
             match loaded with
             | Some r -> r.Managed, r.Native |> List.map (fun (a, b) -> [| a; b |])
             | None -> [], []
-        let init = {| op = "init"; refs = refs; native = native; prelude = Option.defaultValue "" prelude |}
+        {| op = "init"; refs = refs; native = native; prelude = preludePath |}
+
+    let spawn () : Result<string, string> =
+        kill ()
+        let w = WorkerProc(cwd, log, workerEnv ())
+        let init = initialization (Option.defaultValue "" prelude)
         preludeOutcome <- None
         match w.RequestRaw(init, TimeSpan.FromSeconds 120., CancellationToken.None) with
         | Some(text, false, root) ->
@@ -197,7 +217,7 @@ type private Front(log: TextWriter) =
             let elapsedMs = sw.Elapsed.TotalMilliseconds
             match reply with
             | Some(text, isError, root) ->
-                if not w.Alive then worker <- None
+                if root.IsNone || not w.Alive then kill ()
                 (text, isError), root, root.IsNone, elapsedMs
             | None ->
                 let why = if ct.IsCancellationRequested then "was cancelled" else $"timed out after {timeout.TotalSeconds:F0}s"
@@ -213,6 +233,16 @@ type private Front(log: TextWriter) =
         let r, _, _, _ = requestFull msg timeout ct
         r
 
+    // Compare to the actual loaded output, even on reset or a no-build load.
+    member _.WarnIfStale(output: ToolOutput) =
+        match loaded with
+        | Some r ->
+            match r.Sources |> List.tryFind (fun f -> not (File.Exists f) || File.GetLastWriteTimeUtc f > loadedWriteTime) with
+            | Some f ->
+                { output with Text = $"Warning: stale session. {f} changed since the loaded build. Use load_project to refresh.\n{output.Text}" }
+            | None -> output
+        | None -> output
+
     member _.Warm() = ensure () |> ignore
 
     member _.Shutdown() =
@@ -220,9 +250,35 @@ type private Front(log: TextWriter) =
         snapshotDir |> Option.iter Snapshot.delete
         if zero.IsValueCreated then (zero.Value :> IDisposable).Dispose()
 
-    member _.Eval(code: string, timeoutSeconds: int, returnStructured: bool, ct) =
+    // A scratch run shares only the immutable assembly snapshot and environment. In
+    // particular, do not replay a potentially side-effecting prelude just to run a probe.
+    member private _.Scratch(code: string, timeoutSeconds: int, ct: CancellationToken) =
+        ct.ThrowIfCancellationRequested()
+        let sw = Stopwatch.StartNew()
+        let timeout = TimeSpan.FromSeconds(float (Math.Clamp(timeoutSeconds, 1, 120)))
+        let w = WorkerProc(cwd, log, workerEnv ())
+        try
+            let send msg =
+                let left = timeout - sw.Elapsed
+                if left <= TimeSpan.Zero || ct.IsCancellationRequested then None else w.RequestRaw(msg, left, ct)
+            let result =
+                match send (initialization "") with
+                | Some(_, false, _) -> send {| op = "eval"; code = code |}
+                | other -> other
+            let text, error, root =
+                match result with
+                | None when ct.IsCancellationRequested -> "Scratch evaluation was cancelled.", true, None
+                | None -> $"Scratch evaluation timed out after {timeout.TotalSeconds:F0}s.", true, None
+                | Some(_, _, None) -> "The scratch worker exited before replying.", true, None
+                | Some(t, e, r) -> clip 12000 t, e, r
+            (text, error), root, false, sw.Elapsed.TotalMilliseconds
+        finally
+            w.Kill()
+
+    member this.Eval(code: string, timeoutSeconds: int, returnStructured: bool, scratch: bool, ct) =
         let (text, isError), root, restarted, requestMs =
-            requestFull {| op = "eval"; code = code |} (TimeSpan.FromSeconds(float timeoutSeconds)) ct
+            if scratch then this.Scratch(code, timeoutSeconds, ct)
+            else requestFull {| op = "eval"; code = code |} (TimeSpan.FromSeconds(float timeoutSeconds)) ct
         if not returnStructured then plain (text, isError)
         else
             let stats = root |> Option.bind (fun r -> match r.TryGetProperty "stats" with | true, st -> Some st | _ -> None)
@@ -277,6 +333,7 @@ type private Front(log: TextWriter) =
             let stableRefs = r.EditorRefs // not snapshot copies: these paths outlive the next load
             let dir, copies = Snapshot.create r.Built
             let swap p = Map.tryFind p copies |> Option.defaultValue p
+            loadedWriteTime <- File.GetLastWriteTimeUtc(swap r.TargetPath)
             loaded <- Some { r with Managed = r.Managed |> List.map swap }
             let previous = snapshotDir
             snapshotDir <- Some dir
@@ -313,11 +370,15 @@ type private Front(log: TextWriter) =
                             match preludeOutcome with
                             | Some(loaded, message, seconds) -> box {| loaded = loaded; message = message; seconds = seconds |}
                             | None -> null
-                        Some(box {| references = Array.ofList stableRefs; targetPath = r.TargetPath; prelude = prelude |})
+                        Some(box {| references = Array.ofList stableRefs
+                                    sources = Array.ofList r.Sources
+                                    buildTimeMs = DateTimeOffset(loadedWriteTime).ToUnixTimeMilliseconds()
+                                    targetPath = r.TargetPath
+                                    prelude = prelude |})
                     else None }
 
     /// Type-check a project (with overlays) in the server process; the session is untouched.
-    member _.CheckProject(path: string, configuration: string, argArtifactsPath: string option, overlays: (string * string) list, ct: CancellationToken) =
+    member _.CheckProject(path: string, configuration: string, argArtifactsPath: string option, overlays: (string * string) list, ct: CancellationToken, ?fileCheck: bool) =
         let cancelled = plain ("check_project was cancelled.", true)
         if ct.IsCancellationRequested then cancelled else // gave up on while it waited for the gate
         let artifacts =
@@ -325,7 +386,7 @@ type private Front(log: TextWriter) =
             | Some "" -> None
             | Some p -> Some(Path.GetFullPath p)
             | None -> artifactsPath
-        match (try findProjectFile path |> Result.bind (fun p -> checker.Value.Check(p, configuration, artifacts, overlays, ct)) |> Some
+        match (try findProjectFile path |> Result.bind (fun p -> checker.Value.Check(p, configuration, artifacts, overlays, ct, ?requireExisting = fileCheck)) |> Some
                with :? OperationCanceledException when ct.IsCancellationRequested -> None) with
         | None -> cancelled
         | Some(Error e) -> plain (e, true)
@@ -337,8 +398,19 @@ type private Front(log: TextWriter) =
             let errors, warnings = count "error", count "warning"
             let notes = [ for n in checker.Value.Notes -> $"note: {n}" ]
             { Text = clip 20000 (String.Join("\n", $"{errors} errors, {warnings} warnings" :: notes @ lines))
-              IsError = false
+              IsError = defaultArg fileCheck false && errors > 0
               Structured = Some(box {| diagnostics = Array.ofList diags |}) }
+
+    member this.TypecheckFile(project: string, file: string, code: string, artifacts, ct) =
+        match findProjectFile project with
+        | Error e -> plain (e, true)
+        | Ok p ->
+            let full = Path.GetFullPath(file, Path.GetDirectoryName p)
+            if not (full.EndsWith(".fs", StringComparison.OrdinalIgnoreCase) && File.Exists full) then
+                plain ($"Expected an existing .fs file: {full}", true)
+            else
+                let overlay = full, File.ReadAllText(full) + "\n" + code + "\n"
+                this.CheckProject(p, "Debug", artifacts, [ overlay ], ct, fileCheck = true)
 
     member _.Bindings(ct) = request {| op = "bindings" |} (TimeSpan.FromSeconds 60.) ct |> plain
 
@@ -404,11 +476,16 @@ let private toolsJson =
     "inputSchema": { "type": "object", "properties": {
         "code": { "type": "string", "description": "F# code: declarations, expressions, #r/#load/open directives" },
         "timeout_seconds": { "type": "integer", "description": "Kill the session after this many seconds (default 120); state is lost" },
+        "scratch": { "type": "boolean", "description": "Run once in a disposable worker with the loaded project references and environment, without prelude or live bindings. Timeout includes startup (default 30s, max 120s). Does not isolate external effects." },
         "return_structured": { "type": "boolean", "description": "Also return the outcome and cost as structured content: ok, restarted, stats (elapsedMs, allocatedBytes, gen0, gen1, gen2). restarted: the session was lost (timeout or crash); stats are then the wall time and zeros" } },
       "required": ["code"] } },
   { "name": "typecheck",
     "description": "Type-check F# code against the current session (loaded project + earlier bindings) WITHOUT running it or binding anything. Returns inferred signatures, or compiler diagnostics.",
-    "inputSchema": { "type": "object", "properties": { "code": { "type": "string" } }, "required": ["code"] } },
+    "inputSchema": { "type": "object", "properties": {
+        "code": { "type": "string" },
+        "file": { "type": "string", "description": "Check code appended in memory to this compiled .fs file (absolute or relative to project), using the project on disk instead of session bindings. Returns project diagnostics. Requires project." },
+        "project": { "type": "string", "description": "Project for file mode, e.g. the test .fsproj" },
+        "artifacts_path": { "type": "string", "description": "As for check_project in file mode" } }, "required": ["code"] } },
   { "name": "reset",
     "description": "Discard all session state (bindings, opens, loaded assemblies) by starting a fresh session process; keeps the references and prelude from the last load_project without rebuilding.",
     "inputSchema": { "type": "object", "properties": {
@@ -511,8 +588,14 @@ let run () =
 
     let callTool (name: string) (a: JsonElement) (ct: CancellationToken) =
         match name with
-        | "eval" -> front.Eval(str a "code", argInt a "timeout_seconds" 120, argBool a "return_structured" false, ct)
-        | "typecheck" -> front.Typecheck(str a "code", ct)
+        | "eval" ->
+            let scratch = argBool a "scratch" false
+            front.Eval(str a "code", argInt a "timeout_seconds" (if scratch then 30 else 120), argBool a "return_structured" false, scratch, ct)
+        | "typecheck" ->
+            match argStrOpt a "file", argStrOpt a "project" with
+            | None, None -> front.Typecheck(str a "code", ct)
+            | Some file, Some project -> front.TypecheckFile(project, file, str a "code", argStrOpt a "artifacts_path", ct)
+            | _ -> plain ("File typecheck needs both file and project.", true)
         | "reset" -> front.Reset(argStrOpt a "prelude")
         | "load_project" ->
             let path = match str a "path" with "" -> "." | p -> p
@@ -587,7 +670,11 @@ let run () =
                 let sw = Stopwatch.StartNew()
                 let out =
                     try
-                        callTool name args cts.Token
+                        let result = callTool name args cts.Token
+                        match name with
+                        | "typecheck" when (argStrOpt args "file").IsSome -> result
+                        | "load_project" | "eval" | "bindings" | "profile" | "measure" | "reset" | "typecheck" -> front.WarnIfStale result
+                        | _ -> result
                     with
                     | :? OperationCanceledException when cts.IsCancellationRequested ->
                         plain ($"{name} was cancelled.", true)

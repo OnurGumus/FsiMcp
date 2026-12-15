@@ -76,6 +76,7 @@ let msbuildErrors (out: string) (err: string) =
 type Resolved =
     { ProjectFile: string
       TargetPath: string
+      Sources: string list
       /// Assemblies to reference (-r:), in order: the project's output, its closure, host copies, ASP.NET Core.
       Managed: string list
       /// Managed for an editor: the project's own copy where the session runs the host's (the host's copy
@@ -114,6 +115,20 @@ let findProjectFile (path: string) =
 let private closureItems =
     [ "ReferenceCopyLocalPaths"; "RuntimeCopyLocalItems"; "RuntimeTargetsCopyLocalItems"; "NativeCopyLocalItems" ]
 
+/// Project references commonly have a portable PDB alongside the output. Use its
+/// local document paths for freshness checks without evaluating another project.
+let private localDocuments (assembly: string) =
+    let pdb = Path.ChangeExtension(assembly, ".pdb")
+    try
+        use stream = File.OpenRead pdb
+        use provider = MetadataReaderProvider.FromPortablePdbStream stream
+        let reader = provider.GetMetadataReader()
+        [ for h in reader.Documents do
+            let path = reader.GetString(reader.GetDocument(h).Name)
+            if Path.IsPathFullyQualified path && File.Exists path then yield path ]
+    with
+    | :? IOException | :? BadImageFormatException | :? UnauthorizedAccessException -> []
+
 /// Ask MSBuild for the project's runtime closure instead of rewriting reference-assembly paths.
 /// NB: -getItem without a target only EVALUATES; these items are filled by targets and come back [].
 /// `failNote` is appended to the first line of a failure message; `ct` kills the MSBuild run.
@@ -121,7 +136,7 @@ let resolveProjectWith (ct: CancellationToken) (failNote: string) (projectFile: 
     let target = if build then "Build" else "ResolveReferences"
     let args =
         [ "msbuild"; projectFile; "-restore"; $"-t:{target}"; $"-p:Configuration={configuration}"; "-nologo"
-          "-getProperty:TargetPath"; "-getItem:ReferencePath" ]
+          "-getProperty:TargetPath"; "-getItem:ReferencePath"; "-getItem:Compile" ]
         @ (closureItems |> List.map (fun i -> "-getItem:" + i))
         @ (artifactsPath |> Option.map (fun p -> $"-p:ArtifactsPath={p}") |> Option.toList)
     let code, out, err = runProcessCancellable "dotnet" args (Path.GetDirectoryName projectFile) ct
@@ -230,6 +245,13 @@ let resolveProjectWith (ct: CancellationToken) (failNote: string) (projectFile: 
     Ok
         { ProjectFile = projectFile
           TargetPath = targetPath
+          Sources =
+            [ yield projectFile
+              for i in items "Compile" do
+                  let path = str i "FullPath"
+                  if File.Exists path then yield path
+              for path in builtRefs do yield! localDocuments path ]
+            |> List.distinct
           Managed = own @ keep @ hostCopies @ aspnet
           EditorRefs = own @ keep @ (hostShadowed |> List.map fst) @ aspnet
           Built = set (own @ builtRefs) |> Set.filter (fun p -> List.contains p keep || List.contains p own)

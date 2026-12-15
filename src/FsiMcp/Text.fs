@@ -5,19 +5,27 @@ open System.IO
 open System.Text
 open System.Text.Json
 
-/// Accumulates everything written to it until drained. Installed as Console.Out/Error so user code
+/// Bounds captured output even when a snippet prints continuously. Installed as Console.Out/Error so user code
 /// (printfn, background threads) can never write into a protocol stream.
 type Capture() =
     inherit TextWriter()
     let sb = StringBuilder()
+    let limit = 65536
+    let mutable dropped = 0L
+    let keep count =
+        let n = min count (limit - sb.Length)
+        dropped <- dropped + int64 (count - n)
+        n
     override _.Encoding = Encoding.UTF8
-    override _.Write(c: char) = lock sb (fun () -> sb.Append(c) |> ignore)
-    override _.Write(s: string) = if not (isNull s) then lock sb (fun () -> sb.Append(s) |> ignore)
-    override _.Write(buffer: char[], index: int, count: int) = lock sb (fun () -> sb.Append(buffer, index, count) |> ignore)
+    override _.Write(c: char) = lock sb (fun () -> if keep 1 > 0 then sb.Append(c) |> ignore)
+    override _.Write(s: string) = if not (isNull s) then lock sb (fun () -> sb.Append(s, 0, keep s.Length) |> ignore)
+    override _.Write(buffer: char[], index: int, count: int) = lock sb (fun () -> sb.Append(buffer, index, keep count) |> ignore)
 
     /// Everything written since the last drain, with Windows line endings normalised to \n.
     member _.Drain() =
         lock sb (fun () ->
+            if dropped > 0L then sb.Append($"\n... [{dropped} chars clipped]") |> ignore
+            dropped <- 0L
             let s = sb.ToString()
             sb.Clear() |> ignore
             s.Replace("\r\n", "\n"))

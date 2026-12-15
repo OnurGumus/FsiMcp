@@ -344,7 +344,7 @@ type Checker() =
     member _.Notes : string list = List.ofSeq notes
 
     /// Raises OperationCanceledException when `ct` fires (any MSBuild run it started is killed).
-    member _.Check(projectFile: string, configuration: string, artifactsPath: string option, overlayList: (string * string) list, ct: CancellationToken) : Result<Diagnostic list, string> =
+    member _.Check(projectFile: string, configuration: string, artifactsPath: string option, overlayList: (string * string) list, ct: CancellationToken, ?requireExisting: bool) : Result<Diagnostic list, string> =
         if overlayList |> List.exists (fun (p, _) -> String.IsNullOrWhiteSpace p) then Error "Every overlay needs a path." else
         let dir = Path.GetDirectoryName projectFile
         realDirs.Clear()
@@ -364,6 +364,9 @@ type Checker() =
             // An overlay that is no project's source file is added to the checked project, last.
             let sources = HashSet<string>(all |> Seq.collect (fun o -> o.SourceFiles) |> Seq.map real, pathComparer)
             let added = order |> Seq.filter (fun f -> not (sources.Contains(real f))) |> Array.ofSeq
+            if defaultArg requireExisting false && added.Length > 0 then
+                Error $"Not a compiled source file of this project: {added[0]}"
+            else
             let opts = { opts with SourceFiles = Array.append opts.SourceFiles added }
             // The overlays go in before any notification: notifying a project whose references changed
             // makes FCS replace its builder there and then, which checks the references (reading files).

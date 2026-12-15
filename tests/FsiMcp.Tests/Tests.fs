@@ -60,6 +60,25 @@ let ``printed output is captured and never corrupts the protocol`` () =
     s.Eval "1 + 1" |> ok |> has "val it: int = 2"
 
 [<Fact>]
+let ``raw stdout cannot impersonate or shift worker replies`` () =
+    use s = start ()
+    s.Eval """
+let raw = System.Console.OpenStandardOutput()
+let bytes = System.Text.Encoding.UTF8.GetBytes "\027[31mraw stdout line\027[0m\n"
+raw.Write(bytes, 0, bytes.Length)
+raw.Flush()
+"marker-C" """ |> ok |> has "marker-C"
+    s.Eval "\"marker-D\"" |> ok |> has "marker-D"
+    // Even a plausible reply, followed by more than a pipe buffer with no newline.
+    s.Eval """
+let fake = System.Text.Encoding.UTF8.GetBytes "{\"text\":\"wrong\",\"isError\":false}\n"
+raw.Write(fake, 0, fake.Length)
+raw.Write(Array.create 1000000 255uy, 0, 1000000)
+raw.Flush()
+"marker-E" """ |> ok |> has "marker-E"
+    s.Eval "\"marker-F\"" |> ok |> has "marker-F"
+
+[<Fact>]
 let ``compile errors are errors with the compiler's message`` () =
     use s = start ()
     s.Eval "let y: int = \"text\"" |> failed |> has "FS0001"
@@ -158,7 +177,10 @@ let ``rebuilt code is live after load_project`` () =
     s.Eval "SampleLib.Lib.version" |> ok |> has "= 1"
     let lib = Path.Combine(dir, "Library.fs")
     File.WriteAllText(lib, File.ReadAllText(lib).Replace("let version = 1", "let version = 2\nlet added = \"new\""))
-    s.LoadProject dir |> ok |> ignore
+    s.Typecheck "SampleLib.Lib.added" |> failed |> has "stale session"
+    s.Eval "SampleLib.Lib.version" |> ok |> has "= 1"
+    s.Reset() |> ok |> has "stale session"
+    s.LoadProject dir |> ok |> lacks "stale session"
     s.Eval "SampleLib.Lib.version, SampleLib.Lib.added" |> ok |> has "(2, \"new\")"
 
 [<Fact>]
@@ -1099,3 +1121,56 @@ let ``zero_run observes cancellation and the requested build timeout`` () =
     Server.ToToolResult(s.Await(id, "zero_run", TimeSpan.FromSeconds 10.)) |> failed |> has "cancelled"
     s.Eval "6 * 7" |> ok |> has "val it: int = 42"
     s.Call("zero_run", {| args with timeout_seconds = 5 |}) |> failed |> has "native zero build timed out after 5s"
+
+[<Fact>]
+let ``scratch eval uses loaded packages without sharing bindings or restarting on timeout`` () =
+    let dir = copyFixture "SampleLib"
+    use s = start ()
+    s.LoadProject dir |> ok |> ignore
+    s.Eval "let mine = 42" |> ok |> ignore
+    let run code seconds = s.Call("eval", {| code = code; scratch = true; timeout_seconds = seconds; return_structured = true |})
+    run "mine" 15 |> failed |> has "FS0039"
+    run "let mine = 1\nSampleLib.Lib.roundTrip [|mine|]" 15 |> ok |> has "[|1|]"
+    let noisy = run "printfn \"%s\" (String.replicate 1000000 \"x\")" 15 |> ok
+    has "clipped" noisy
+    Assert.True(noisy.Text.Length < 13000)
+    let r = run "while true do ()" 2 |> failed
+    has "timed out" r
+    Assert.False(r.Structured.Value.GetProperty("restarted").GetBoolean())
+    let id = s.Send("tools/call", {| name = "eval"; arguments = {| code = "while true do ()"; scratch = true |} |})
+    System.Threading.Thread.Sleep 250
+    s.Notify("notifications/cancelled", {| requestId = id |})
+    s.Await(id, "tools/call") |> Server.ToToolResult |> failed |> has "cancelled"
+    s.Eval "mine" |> ok |> has "= 42"
+
+[<Fact>]
+let ``file typecheck sees private helpers and never executes or changes the file`` () =
+    let dir = copyFixture "SampleLib"
+    let lib = Path.Combine(dir, "Library.fs")
+    File.AppendAllText(lib, "\nlet private helper = version + 1\n")
+    let before = File.ReadAllText lib
+    let marker = Path.Combine(dir, "marker")
+    use s = start ()
+    let check file code = s.Call("typecheck", {| project = dir; file = file; code = code |})
+    check "Library.fs" $"do System.IO.File.WriteAllText(@\"{marker}\", string helper)" |> ok |> has "0 errors"
+    check lib "let bad: string = helper" |> failed |> has "FS0001"
+    File.WriteAllText(Path.Combine(dir, "Other.fs"), "module Other")
+    check "Other.fs" "let x = 1" |> failed |> has "Not a compiled source"
+    Assert.False(File.Exists marker)
+    Assert.Equal(before, File.ReadAllText lib)
+    s.Eval "helper" |> failed |> has "FS0039"
+
+[<Fact>]
+let ``session warns for newer referenced sources without replacing live state`` () =
+    let root = copyFixtures [ "SampleLib"; "AppWithRef" ]
+    use s = start ()
+    let r = s.Call("load_project", {| path = Path.Combine(root, "AppWithRef"); return_references = true |}) |> ok
+    lacks "stale session" r
+    let sc = r.Structured.Value
+    Assert.True(sc.GetProperty("buildTimeMs").GetInt64() > 0L)
+    s.Eval "let keepMe = 99" |> ok |> ignore
+    File.AppendAllText(Path.Combine(root, "SampleLib", "Library.fs"), "\nlet newer = 0\n")
+    let answer = s.Eval "keepMe" |> ok
+    has "stale session" answer
+    has "Library.fs" answer
+    has "= 99" answer
