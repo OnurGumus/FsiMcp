@@ -32,8 +32,15 @@ let ``initialize and tools/list describe the server`` () =
     Assert.Equal("fsi-mcp", init.GetProperty("serverInfo").GetProperty("name").GetString())
     Assert.Equal("2025-06-18", init.GetProperty("protocolVersion").GetString())
     let tools = s.Request("tools/list", (obj ()))
-    let names = [ for t in tools.GetProperty("tools").EnumerateArray() -> t.GetProperty("name").GetString() ]
+    let listed = tools.GetProperty("tools").EnumerateArray() |> Seq.toList
+    let names = [ for t in listed -> t.GetProperty("name").GetString() ]
     Assert.Equal<string list>([ "eval"; "typecheck"; "reset"; "bindings"; "profile"; "load_project"; "check_project"; "measure"; "zero_check"; "zero_run" ], names)
+
+    let eval = listed |> List.find (fun t -> t.GetProperty("name").GetString() = "eval")
+    let description = eval.GetProperty("description").GetString()
+    Assert.Contains("Raw stdout", description)
+    Assert.Contains("discarded", description)
+    Assert.Contains("Console.Out", description)
 
 // ---------------------------------------------------------------- eval
 
