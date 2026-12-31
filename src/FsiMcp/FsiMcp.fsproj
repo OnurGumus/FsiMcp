@@ -8,7 +8,7 @@
     <RollForward>LatestMajor</RollForward>
     <DisableImplicitFSharpCoreReference>true</DisableImplicitFSharpCoreReference>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
-    <Version>0.5.1</Version>
+    <Version>0.6.0</Version>
 
     <PackAsTool>true</PackAsTool>
     <ToolCommandName>fsi-mcp</ToolCommandName>
@@ -41,10 +41,10 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- FCS pins FSharp.Core exactly. The host's FSharp.Core is the one a session runs on, so it must be
-         at least the loaded project's version. -->
-    <PackageReference Include="FSharp.Core" Version="10.1.401" />
-    <PackageReference Include="FSharp.Compiler.Service" Version="43.12.401" />
+    <!-- Hosted FSI uses the server's copies of both assemblies even when the project references
+         them directly. Keep FCS and its exact FSharp.Core dependency in sync. -->
+    <PackageReference Include="FSharp.Core" Version="11.0.102" />
+    <PackageReference Include="FSharp.Compiler.Service" Version="43.14.102" />
     <!-- Used by the SERVER process only (profile tool), never inside the worker's session. -->
     <PackageReference Include="Microsoft.Diagnostics.NETCore.Client" Version="0.2.621003" />
     <!-- The profiler's dependency, pinned to a recent version: the session runs this copy in place of the

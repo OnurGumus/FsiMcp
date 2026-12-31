@@ -79,6 +79,8 @@ type Resolved =
       Sources: string list
       /// Assemblies to reference (-r:), in order: the project's output, its closure, host copies, ASP.NET Core.
       Managed: string list
+      /// A different FCS needed by the project's compiled code, separate from FSI's own compiler.
+      ProjectCompiler: string option
       /// Managed for an editor: the project's own copy where the session runs the host's (the host's copy
       /// lives in this tool's install folder, which a tool update deletes).
       EditorRefs: string list
@@ -178,15 +180,20 @@ let resolveProjectWith (ct: CancellationToken) (failNote: string) (projectFile: 
     let managed = managedItems |> List.map (fun i -> str i "Identity")
     let keep, shadowed =
         managed |> List.partition (fun p -> not (hostAssemblies.ContainsKey(Path.GetFileNameWithoutExtension p)))
+    let mutable projectCompiler = None
     for p in shadowed do
         try
             let name = Path.GetFileNameWithoutExtension p
             let want = AssemblyName.GetAssemblyName(p).Version
             let have = AssemblyName.GetAssemblyName(hostAssemblies[name]).Version
-            if want > have then
+            if name.Equals("FSharp.Compiler.Service", StringComparison.OrdinalIgnoreCase) && want <> have then
+                // Even a newer FCS can lack a method signature used by an older project.
+                projectCompiler <- Some p
+                notes.Add $"Project code uses FSharp.Compiler.Service {want} separately from FSI's {have}. Avoid passing compiler objects between them."
+            elif want > have then
                 notes.Add $"CONFLICT: project wants {name} {want}, host has {have} (host wins; may fail at runtime)"
         with _ -> ()
-    // The host's copy is what will run, so compile against it too. Shared-framework assemblies, System.*
+    // Compile interactive expressions against the host's copies. Shared-framework assemblies, System.*
     // and FSharp.Core are already FSI's default references; app-local ones (e.g. FCS itself) are not.
     let frameworkDir = Path.TrimEndingDirectorySeparator(RuntimeEnvironment.GetRuntimeDirectory())
     // (the project's copy, the host's copy) of each app-local assembly the host shadows.
@@ -253,8 +260,9 @@ let resolveProjectWith (ct: CancellationToken) (failNote: string) (projectFile: 
               for path in builtRefs do yield! localDocuments path ]
             |> List.distinct
           Managed = own @ keep @ hostCopies @ aspnet
+          ProjectCompiler = projectCompiler
           EditorRefs = own @ keep @ (hostShadowed |> List.map fst) @ aspnet
-          Built = set (own @ builtRefs) |> Set.filter (fun p -> List.contains p keep || List.contains p own)
+          Built = set (own @ builtRefs) |> Set.filter (fun p -> List.contains p keep || List.contains p own || projectCompiler = Some p)
           Native = native
           Notes = List.ofSeq notes }
 

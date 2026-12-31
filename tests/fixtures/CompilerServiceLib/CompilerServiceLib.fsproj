@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Library.fs" />
+    <PackageReference Update="FSharp.Core" Version="11.0.102" />
+    <PackageReference Include="FSharp.Compiler.Service" Version="43.14.102" />
+  </ItemGroup>
+</Project>

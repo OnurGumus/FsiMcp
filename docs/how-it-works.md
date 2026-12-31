@@ -40,6 +40,17 @@ Freshness compares the loaded assembly timestamp with the project file, MSBuild 
 local source paths found in referenced projects’ portable PDBs. Missing inputs also trigger a warning.
 This check cannot detect unsaved changes, preserved timestamps or references without local source paths.
 
+### Projects that use FSharp.Compiler.Service
+
+FsiMcp hosts F# 11 on .NET 10 or later. The project's SDK builds the project, while FSI and
+`check_project` use the compiler bundled with FsiMcp. Checking a file in memory does not run it.
+
+If the project references a different version of `FSharp.Compiler.Service`, `load_project` reports
+both versions. The compiled project uses its own compiler service in a separate assembly load
+context. Interactive expressions use FSI's copy. The two copies define distinct types, so keep
+compiler objects such as `FSharpChecker` inside the project and return ordinary data to FSI.
+Both contexts share the host's `FSharp.Core`.
+
 ## Output for an LLM
 
 - `let` bindings echo only their type (`val x: T`); evaluate an expression to see a value.

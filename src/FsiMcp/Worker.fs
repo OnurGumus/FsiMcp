@@ -22,13 +22,22 @@ let private managedByName = ConcurrentDictionary<string, string>(StringComparer.
 let private nativeByName = ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase)
 
 /// Runtime binding for the referenced closure: managed by simple name, native by library-name variants.
-let private installResolvers () =
+let private installResolvers (projectCompiler: string) =
+    // FSI already loaded FCS in the default context. Give project assemblies their own
+    // binding only on a mismatch, sharing FSharp.Core and framework types with FSI.
+    let project =
+        if projectCompiler = "" then AssemblyLoadContext.Default
+        else
+            { new AssemblyLoadContext("project") with
+                override this.Load(name) =
+                    if name.Name = "FSharp.Compiler.Service" then this.LoadFromAssemblyPath projectCompiler
+                    else null }
     AssemblyLoadContext.Default.add_Resolving(
-        Func<AssemblyLoadContext, AssemblyName, Assembly>(fun ctx name ->
+        Func<AssemblyLoadContext, AssemblyName, Assembly>(fun _ name ->
             match managedByName.TryGetValue name.Name with
-            | true, p -> ctx.LoadFromAssemblyPath p
+            | true, p -> project.LoadFromAssemblyPath p
             | _ -> null))
-    AssemblyLoadContext.Default.add_ResolvingUnmanagedDll(
+    let resolveNative =
         Func<Assembly, string, nativeint>(fun _ name ->
             [ name; name + ".dylib"; "lib" + name + ".dylib"; name + ".so"; "lib" + name + ".so"; name + ".dll" ]
             |> List.tryPick (fun c ->
@@ -36,7 +45,9 @@ let private installResolvers () =
                 | true, p -> Some p
                 | _ -> None)
             |> Option.map NativeLibrary.Load
-            |> Option.defaultValue IntPtr.Zero))
+            |> Option.defaultValue IntPtr.Zero)
+    AssemblyLoadContext.Default.add_ResolvingUnmanagedDll resolveNative
+    if project <> AssemblyLoadContext.Default then project.add_ResolvingUnmanagedDll resolveNative
 
 let private severity (d: FSharpDiagnostic) =
     match d.Severity with
@@ -531,7 +542,7 @@ type private Session(refs: string list, outCap: Capture, errCap: Capture) =
         let text = String.Join("\n", parts)
         (if text = "" then "ok (no errors)" else text), hasErrors
 
-/// Worker entry point. Requests: {op: init, refs, native, prelude} | {op: eval, code} | {op: typecheck, code}
+/// Worker entry point. Requests: {op: init, refs, native, projectCompiler, prelude} | {op: eval, code} | {op: typecheck, code}
 /// | {op: bindings} | {op: measure, expr, iterations}; every reply is {text, isError}, some with extra fields.
 let run (replyHandle: string) =
     use pipe = new Pipes.AnonymousPipeClientStream(Pipes.PipeDirection.Out, replyHandle)
@@ -542,7 +553,6 @@ let run (replyHandle: string) =
     Console.SetOut outCap
     Console.SetError errCap
     Console.SetIn(new StringReader(""))
-    installResolvers ()
     let reply (text: string, isError: bool) = writeLine protocolOut {| text = text; isError = isError |}
     let replyWith (text: string, isError: bool) (extra: (string * obj) list) =
         let d = Collections.Generic.Dictionary<string, obj>()
@@ -564,6 +574,7 @@ let run (replyHandle: string) =
                     managedByName[Path.GetFileNameWithoutExtension p] <- p
                 for n in r.GetProperty("native").EnumerateArray() do
                     nativeByName[n[0].GetString()] <- n[1].GetString()
+                installResolvers (str r "projectCompiler")
                 let s = Session(refs, outCap, errCap)
                 s.Eval "()" |> ignore // pay the compiler's JIT now, not on the first real eval
                 session <- Some s

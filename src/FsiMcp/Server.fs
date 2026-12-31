@@ -174,7 +174,8 @@ type private Front(log: TextWriter) =
             match loaded with
             | Some r -> r.Managed, r.Native |> List.map (fun (a, b) -> [| a; b |])
             | None -> [], []
-        {| op = "init"; refs = refs; native = native; prelude = preludePath |}
+        let compiler = loaded |> Option.bind (fun r -> r.ProjectCompiler) |> Option.defaultValue ""
+        {| op = "init"; refs = refs; native = native; projectCompiler = compiler; prelude = preludePath |}
 
     let spawn () : Result<string, string> =
         kill ()
@@ -334,7 +335,7 @@ type private Front(log: TextWriter) =
             let dir, copies = Snapshot.create r.Built
             let swap p = Map.tryFind p copies |> Option.defaultValue p
             loadedWriteTime <- File.GetLastWriteTimeUtc(swap r.TargetPath)
-            loaded <- Some { r with Managed = r.Managed |> List.map swap }
+            loaded <- Some { r with Managed = List.map swap r.Managed; ProjectCompiler = Option.map swap r.ProjectCompiler }
             let previous = snapshotDir
             snapshotDir <- Some dir
             let started = spawn () // kills the previous worker first

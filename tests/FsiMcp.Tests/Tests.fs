@@ -301,7 +301,7 @@ let ``load_project returns its references as structured content when asked`` () 
 
 // On .NET 11 Logging.Abstractions belongs to the shared framework. These two tests
 // need the app-local copy shipped by the server, which is the .NET 10 scenario.
-let private loggingServer () =
+let private net10Server () =
     (new Server(env = [ "DOTNET_ROLL_FORWARD", "Minor" ])).Start()
 
 [<Fact>]
@@ -309,7 +309,7 @@ let ``load_project returns the project's own copy of a package the server also s
     // The session runs the server's copy (one assembly per name in a process); an editor given that path
     // breaks when the tool is updated and its folder deleted. References are for editors: the package's.
     let dir = copyFixture "HostShadowLib"
-    use s = loggingServer ()
+    use s = net10Server ()
     let r = s.Call("load_project", {| path = dir; return_references = true |}) |> ok
     let refs = [ for e in r.Structured.Value.GetProperty("references").EnumerateArray() -> e.GetString() ]
     let sep = string Path.DirectorySeparatorChar
@@ -324,10 +324,30 @@ let ``a project using a recent Microsoft.Extensions.Logging runs in the session`
     // The server ships Logging.Abstractions (a dependency of its profiler); the session runs the server's
     // copy, so it must be at least as recent as what current projects use.
     let dir = copyFixture "HostShadowLib"
-    use s = loggingServer ()
+    use s = net10Server ()
     let r = s.LoadProject dir |> ok
     Assert.DoesNotContain("CONFLICT", r.Text)
     s.Eval "HostShadowLib.Lib.builderAssemblyMajor ()" |> ok |> has "val it: int = 10"
+
+[<Fact>]
+let ``a net10 project using the F# 11 compiler service runs in the session`` () =
+    let dir = copyFixture "CompilerServiceLib"
+    use s = net10Server ()
+    let loaded = s.LoadProject dir |> ok
+    s.Eval "CompilerServiceLib.languageVersion \"11.0\"" |> ok |> has "= \"11.0\""
+    loaded |> lacks "CONFLICT"
+    loaded |> lacks "separately"
+
+[<Fact>]
+let ``a project built against the F# 10 compiler service keeps its own FSharpChecker API`` () =
+    let dir = copyFixture "CompilerServiceLib"
+    let proj = Path.Combine(dir, "CompilerServiceLib.fsproj")
+    File.WriteAllText(proj, File.ReadAllText(proj).Replace("43.14.102", "43.12.401").Replace("11.0.102", "10.1.401"))
+    use s = net10Server ()
+    s.LoadProject dir |> ok |> has "FSharp.Compiler.Service 43.12.401"
+    let code = "CompilerServiceLib.languageVersion \"10.0\""
+    s.Eval code |> ok |> has "= \"10.0\""
+    s.Call("eval", {| code = code; scratch = true |}) |> ok |> has "= \"10.0\""
 
 [<Fact>]
 let ``load_project without return_references and eval carry no structured content`` () =
