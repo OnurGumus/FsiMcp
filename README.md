@@ -57,6 +57,8 @@ Prefer not to install? `dnx FsiMcp --yes` runs it straight from NuGet.
 | `profile` | run F# like `eval` and report where the CPU time or the allocations went |
 | `bindings` | list what the session has defined |
 | `measure` | time and allocations per call of an expression |
+| `prove_quotation` | check a live F# quotation for all inputs with DotNetProve |
+| `mutate_quotation` | find small implementation changes a quoted postcondition misses |
 | `zero_check` | check F# against zero's compile-time subset, with named rules (never runs it) |
 | `zero_run` | opt-in: build the snippet natively with the zero SDK and run it once |
 
@@ -74,6 +76,41 @@ than the loaded build. Only `load_project` refreshes it.
 without replaying the prelude or sharing live bindings. The timeout includes startup (30 seconds by
 default, 120 maximum). Cancellation, failure and timeout leave the original session intact. Output is
 clipped. Code can still access files, networks and other external resources.
+
+## Check a property in the same session
+
+The first quotation check uses `dotnet dnx` to resolve a pinned
+[DotNetProve](https://github.com/OnurGumus/DotNetProve) package. No global tool
+installation is needed. While the preview package is unpublished, point
+`FSIMCP_PROVE_SOURCE` at the local folder containing its packages.
+An agent can send this to `prove_quotation` directly.
+
+```json
+{"expr":"<@ fun (x:int) -> x + 1 > x @>"}
+```
+
+The counterexample is `x = 2147483647`. To try a guard without rewriting the property,
+bind it once with `eval` and then splice it into a second check.
+
+```text
+eval             {"code":"let grows = <@ fun (x:int) -> x + 1 > x @>"}
+prove_quotation  {"expr":"grows"}
+prove_quotation  {"expr":"<@ fun x -> x = System.Int32.MaxValue || (%grows) x @>"}
+```
+
+The last call returns `proved`. The session keeps its bindings and the value of `it`.
+To see whether a contract catches a boundary error, send this to `mutate_quotation`.
+
+```json
+{"expr":"<@ fun (x:int) -> x <= 10 @>","postcondition":"<@ fun x accepted -> x <= 10 || not accepted @>"}
+```
+
+The original passes. Changing the cutoff to 9 survives because the contract
+says nothing about accepting 10. The result includes that input.
+
+Only use trusted expressions. FSI runs the code that constructs the quotation, including
+splices. DotNetProve inspects the quoted body without executing it.
+See [setup, supported expressions and verdicts](docs/how-it-works.md#live-quotation-proofs).
 
 ## Zero mode
 

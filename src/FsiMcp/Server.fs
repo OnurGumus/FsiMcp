@@ -415,6 +415,24 @@ type private Front(log: TextWriter) =
 
     member _.Bindings(ct) = request {| op = "bindings" |} (TimeSpan.FromSeconds 60.) ct |> plain
 
+    member _.CheckQuotation(op: string, expr: string, post: string, budgetMs: int, ct: CancellationToken) =
+        let failure status message restarted =
+            { Text = message; IsError = true
+              Structured = Some(box {| status = status; reason = message; inputs = Array.empty<string>; restarted = restarted |}) }
+        if String.IsNullOrWhiteSpace expr then failure "invalid" "Provide a typed quotation in expr." false
+        elif op = "mutate_quotation" && String.IsNullOrWhiteSpace post then failure "invalid" "Provide a typed postcondition." false
+        elif budgetMs < 1 || budgetMs > 120000 then failure "invalid" "budget_ms must be between 1 and 120000." false
+        elif ct.IsCancellationRequested then failure "unresolved" $"{op} was cancelled." false
+        else
+            // Allow compilation, tool discovery and the library's five-second
+            // shutdown grace before enforcing the worker's hard deadline.
+            let (text, isError), root, restarted, _ =
+                requestFull {| op = op; expr = expr; postcondition = post; budget_ms = budgetMs |}
+                    (TimeSpan.FromMilliseconds(float (budgetMs + QuotationProof.discoveryMs) + 15000.)) ct
+            match root |> Option.bind (fun r -> match r.TryGetProperty "proof" with true, v -> Some v | _ -> None) with
+            | Some proof -> { Text = text; IsError = isError; Structured = Some(box proof) }
+            | None -> failure "unresolved" text restarted
+
     /// Time and allocations per call of an expression, measured in the worker.
     member _.Measure(expr: string, iterations: int, timeoutSeconds: int, ct) =
         let (text, isError), root, restarted, _ =
@@ -533,6 +551,19 @@ let private toolsJson =
         "iterations": { "type": "integer", "description": "Number of calls, 10 to 1000000 (default: as many as fit in about 1 s)" },
         "timeout_seconds": { "type": "integer", "description": "Kill the session after this many seconds (default 60); state is lost. Each call should take well under a second; very slow expressions need a larger timeout_seconds" } },
       "required": ["expr"] } },
+  { "name": "prove_quotation",
+    "description": "Check an F# quotation for every int/bool input using DotNetProve in the live FSI session. Pass expr as <@ fun (x:int) -> x + 1 > x @> or a typed quotation binding from eval. Splice prior quoted predicates with (%predicate) x. Like eval, constructing the quotation can run code. The prover does not run its body. Only status proved establishes the claim. Counterexamples include inputs. On first use dotnet dnx may download the pinned DotNetProve tool.",
+    "inputSchema": { "type": "object", "properties": {
+        "expr": { "type": "string", "description": "Trusted F# expression producing a typed quotation" },
+        "budget_ms": { "type": "integer", "minimum": 1, "maximum": 120000, "default": 10000, "description": "Prover budget. Cancellation or exceeding the 75s additional discovery and shutdown allowance restarts the session." } },
+      "required": ["expr"] } },
+  { "name": "mutate_quotation",
+    "description": "Test a postcondition against small edits to an F# implementation in the live session. Both are trusted typed quotations or bindings. First proves the original, then changes only the implementation. Inspect surviving edits and counterexamples. Covered only describes the generated edits. Like eval, constructing quotations can run code. First use may download DotNetProve via dotnet dnx.",
+    "inputSchema": { "type": "object", "properties": {
+        "expr": { "type": "string", "description": "Implementation, e.g. <@ fun (x:int) -> x <= 10 @>" },
+        "postcondition": { "type": "string", "description": "Takes the same int/bool inputs in order followed by the result, e.g. <@ fun x accepted -> x <= 10 || not accepted @>" },
+        "budget_ms": { "type": "integer", "minimum": 1, "maximum": 120000, "default": 10000, "description": "Total prover budget for the original and mutations. Cancellation or hard timeout restarts the session." } },
+      "required": ["expr", "postcondition"] } },
   { "name": "zero_check",
     "description": "Check F# code against zero's compile-time subset WITHOUT running it: the ZeroCSharp.Sdk zero03 managed compile of a native target (not the ZeroTarget=dotnet path, which compiles against .NET's libraries and accepts .NET-only code). Returns the compiler diagnostics, each with a named zero rule and an explanation, plus warnings the compiler cannot express (synchronous try ... with; a value made in an arena scope stored outside it). Never touches the F# Interactive session. It proves compile-time properties only: arena lifetime, leaks and use-after-free are run-time facts that only a native run can show.",
     "inputSchema": { "type": "object", "properties": {
@@ -552,7 +583,7 @@ let private toolsJson =
         .RootElement.Clone()
 
 let private instructions =
-    "Persistent F# Interactive (FSI) session. Use load_project to make a project's code available (and again after editing it), then eval to run F# against it; state persists across eval calls. Use typecheck to check code without executing it. Prefer this over writing throwaway console projects or scripts for probing F# code."
+    "Persistent F# Interactive (FSI) session. Use load_project to make a project's code available (and again after editing it), then eval to run F# against it; state persists across eval calls. Use typecheck to check code without executing it. Use prove_quotation for all-input int/bool properties and counterexamples over live F# quotations. Use mutate_quotation to check which implementation edits a postcondition catches. Prefer this over writing throwaway console projects or scripts for probing F# code."
 
 /// A string argument that was given (possibly ""), or None when absent.
 let private argStrOpt (a: JsonElement) (name: string) =
@@ -625,6 +656,13 @@ let run () =
             let mode = match str a "mode" with "alloc" -> Profiler.Alloc | _ -> Profiler.Cpu
             front.Profile(str a "code", mode, argInt a "top" 15, argInt a "timeout_seconds" 120, ct)
         | "measure" -> front.Measure(str a "expr", argInt a "iterations" 0, argInt a "timeout_seconds" 60, ct)
+        | "prove_quotation" | "mutate_quotation" ->
+            let budget =
+                match a.TryGetProperty "budget_ms" with
+                | false, _ -> 10000
+                | true, v when v.ValueKind = JsonValueKind.Number -> snd (v.TryGetInt32())
+                | _ -> 0
+            front.CheckQuotation(name, str a "expr", str a "postcondition", budget, ct)
         | "zero_check" -> front.ZeroCheck(str a "code", argInt a "timeout_seconds" 60, ct)
         | "zero_run" ->
             let allow = argBool a "allow_run" false || Environment.GetEnvironmentVariable "FSIMCP_ZERO_RUN" = "1"
@@ -674,7 +712,7 @@ let run () =
                         let result = callTool name args cts.Token
                         match name with
                         | "typecheck" when (argStrOpt args "file").IsSome -> result
-                        | "load_project" | "eval" | "bindings" | "profile" | "measure" | "reset" | "typecheck" -> front.WarnIfStale result
+                        | "load_project" | "eval" | "bindings" | "profile" | "measure" | "prove_quotation" | "mutate_quotation" | "reset" | "typecheck" -> front.WarnIfStale result
                         | _ -> result
                     with
                     | :? OperationCanceledException when cts.IsCancellationRequested ->

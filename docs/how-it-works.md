@@ -180,6 +180,114 @@ count suggests. `timeout_seconds` (default 60) works as for `eval`. Each call sh
 second; with the default `iterations` the whole run is about 14 calls' worth for a slow expression, so
 very slow expressions (or many iterations of a slow one) need a larger `timeout_seconds`.
 
+## Live quotation proofs
+
+`prove_quotation` takes an F# expression in `expr`. It can be a typed quotation such as
+`<@ fun (x:int) -> x + 1 > x @>`, a value made with `eval`, or an expression composing
+several quoted lambdas. Like `eval`, it can run arbitrary code while constructing the
+quotation. Use it in trusted sessions. The worker reads the resulting typed value directly
+and calls DotNetProve. Printed text cannot supply a verdict.
+
+Both quotation tools share a worker-local library. Other tools never download it.
+On first use the worker runs `dotnet dnx DotNetProve@0.1.34-quotations.1 --yes`
+with an explicit NuGet source and forwards `fsi --path` to the tool. The SDK
+manages the package cache. Each worker remembers the library after a successful
+lookup. A failed restore returns `unresolved` and can be retried in the same session.
+
+The default source is nuget.org. **This preview pin is unpublished.** Set
+`FSIMCP_PROVE_SOURCE` to a trusted absolute directory containing the pinned
+`DotNetProve` and platform-specific packages. Update the pin when releasing.
+For an existing build, `FSIMCP_QUOTATIONS_PATH` takes precedence and bypasses
+`dnx` entirely. Set it to the absolute path printed by that build's
+`dotnet-prove fsi --path`. Keep the library next to its CLI and dependencies.
+Restart the server to change environment settings.
+
+Use a curried function with named `int` or `bool` inputs and a Boolean result. The prover
+supports integer addition, subtraction, multiplication, comparisons, Boolean logic,
+conditional expressions, immutable locals and directly applied quoted lambdas.
+Loading a project makes its types available to FSI. It does not make ordinary calls
+into the project verifiable as quotations. For a reusable helper, bind its quotation
+with `eval` and splice it with `(%helper) x`. For claims about the actual compiled
+implementation, use DotNetProve on the project's assembly.
+
+The MCP result contains `structuredContent` with `status`, `inputs`, `reason` and `restarted`.
+For `prove_quotation`, only `proved` sets `isError` to false.
+
+| Status | What the agent can conclude |
+| --- | --- |
+| `proved` | The property holds for every input. |
+| `counterexample` | The property is false. `inputs` contains the named values to try. |
+| `unsupported` | The translator rejected the quotation. The claim stays open. |
+| `invalid` | Fix the expression or arguments and try again. |
+| `unresolved` | No verdict was established. Check `reason` for a missing tool, timeout or worker failure. |
+
+`budget_ms` ranges from 1 to 120000 and defaults to 10000. A normal prover timeout
+leaves the FSI session intact. Cancellation during a call or exceeding the additional
+75 seconds allowed for discovery (up to 60 seconds), compilation and shutdown kills the worker.
+When `restarted` is true, recreate any session bindings before trying again.
+
+### Find gaps in a postcondition
+
+`mutate_quotation` takes an implementation in `expr` and a `postcondition`.
+Both can be typed quotations or live bindings. The implementation can return
+an `int` or `bool`. The postcondition takes its inputs in order, followed by
+the result, and returns a Boolean. For example, try the following calls.
+
+```text
+eval              {"code":"let eligible = <@ fun (income:int) -> income <= 10 @>"}
+mutate_quotation  {"expr":"eligible","postcondition":"<@ fun income accepted -> income <= 10 || not accepted @>"}
+mutate_quotation  {"expr":"eligible","postcondition":"<@ fun income accepted -> accepted = (income <= 10) @>"}
+```
+
+DotNetProve proves the original first, then applies one edit at a time to
+the implementation alone. The two stages share `budget_ms`. An original that
+fails returns `counterexample` before any edits. For mutation results inspect
+`report.mutations` for changes, statuses and counterexamples.
+
+- `survived` means an edit changed behavior and the contract still held.
+  The first check misses a cutoff of 9. The counterexample is income 10.
+- `covered` means every generated edit was caught or equivalent. The second
+  check catches all five edits. This covers only the generated edits.
+- `unresolved` includes incomplete analysis and implementations with no
+  supported edits. The report is included when available.
+
+Only `covered` clears `isError` for this tool.
+
+### Check a postcondition on a reflected definition
+
+If the function has `[<ReflectedDefinition>]`, an agent can reuse its F# body without
+copying the implementation into the property. Run this once with `eval`.
+
+```fsharp
+open Microsoft.FSharp.Quotations
+open Microsoft.FSharp.Quotations.Patterns
+
+[<ReflectedDefinition>]
+let next (x:int) = x + 1
+
+let body =
+    match <@ next 0 @> with
+    | Call(_, m, _) -> Expr.TryGetReflectedDefinition m |> Option.get |> Expr.Cast<int -> int>
+    | _ -> failwith "Expected a call"
+
+let increases = <@ fun (x:int) result -> result > x @>
+```
+
+Then send each expression to `prove_quotation`.
+
+```json
+{"expr":"<@ fun x -> (%increases) x ((%body) x) @>"}
+```
+
+The counterexample is `Int32.MaxValue`. Excluding that input makes the postcondition provable.
+
+```json
+{"expr":"<@ fun x -> x = System.Int32.MaxValue || (%increases) x ((%body) x) @>"}
+```
+
+This checks the reflected expression. A direct call such as `<@ fun x -> next x > x @>`
+remains unsupported because the prover does not expand reflected definitions automatically.
+
 ## Zero mode
 
 `zero_check` answers "would this compile for zero?" without a zero session. It keeps a throw-away
@@ -249,12 +357,14 @@ The server runs in the client's working directory, so coding agents can pass rep
 ## Development
 
 ```sh
+# Optional, to include real prover and dnx cache tests
+export FSIMCP_PROVE_SOURCE=/absolute/path/to/pinned/packages
 dotnet test -c Release                           # drives the real server over stdio (a few minutes)
 dotnet pack src/FsiMcp -c Release -o artifacts
 ```
 
 - `src/FsiMcp/`: `ProjectResolver.fs` (MSBuild → references), `Worker.fs` (the FSI host),
-  `Server.fs` (MCP), `Text.fs` (capture, JSON helpers).
+  `Server.fs` (MCP), `QuotationProof.fs` (DotNetProve), `Text.fs` (capture, JSON helpers).
 - `tests/FsiMcp.Tests/`: end-to-end tests over stdio; `tests/fixtures/` holds projects they build.
 - `scripts/repl.py`: keeps one session alive behind a Unix socket, for driving it from a shell.
 - Releases: [RELEASING.md](../RELEASING.md).
