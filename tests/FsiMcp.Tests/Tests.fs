@@ -34,13 +34,127 @@ let ``initialize and tools/list describe the server`` () =
     let tools = s.Request("tools/list", (obj ()))
     let listed = tools.GetProperty("tools").EnumerateArray() |> Seq.toList
     let names = [ for t in listed -> t.GetProperty("name").GetString() ]
-    Assert.Equal<string list>([ "eval"; "typecheck"; "reset"; "bindings"; "profile"; "load_project"; "check_project"; "measure"; "zero_check"; "zero_run" ], names)
+    Assert.Equal<string list>([ "eval"; "typecheck"; "reset"; "bindings"; "profile"; "load_project"; "check_project"; "measure"; "prove_quotation"; "mutate_quotation"; "zero_check"; "zero_run" ], names)
 
     let eval = listed |> List.find (fun t -> t.GetProperty("name").GetString() = "eval")
     let description = eval.GetProperty("description").GetString()
     Assert.Contains("Raw stdout", description)
     Assert.Contains("discarded", description)
     Assert.Contains("Console.Out", description)
+
+// ---------------------------------------------------------------- prove_quotation
+
+let private proofStatus status (result: ToolResult) =
+    let proof = result.Structured.Value
+    Assert.Equal<string>(status, proof.GetProperty("status").GetString())
+    Assert.Equal(status <> "proved" && status <> "covered", result.IsError)
+    Assert.False(proof.GetProperty("restarted").GetBoolean())
+    proof
+
+[<Fact>]
+let ``prove_quotation rejects invalid input without running a non-quotation`` () =
+    use s = start ()
+    s.Eval "let mutable ran = false" |> ok |> ignore
+    for expr in [" "; "missingQuotation"; "ran <- true; true"] do
+        s.Call("prove_quotation", {| expr = expr |}) |> proofStatus "invalid" |> ignore
+    for budget in [0L; 120001L; Int64.MaxValue] do
+        s.Call("prove_quotation", {| expr = "<@ fun x -> x + 1 > x @>"; budget_ms = budget |})
+        |> proofStatus "invalid" |> ignore
+    s.Eval "ran" |> ok |> has "false"
+
+[<Fact>]
+let ``prove_quotation reports an unavailable prover and preserves the session`` () =
+    let missing = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString() + ".dll")
+    use s = (new Server(env = ["FSIMCP_QUOTATIONS_PATH", missing])).Start()
+    s.Eval "let claim = <@ fun x -> x + 1 > x @>\n6 * 7" |> ok |> ignore
+    let proof = s.Call("prove_quotation", {| expr = "claim" |}) |> proofStatus "unresolved"
+    Assert.Contains("FSIMCP_QUOTATIONS_PATH", proof.GetProperty("reason").GetString())
+    s.Eval "it" |> ok |> has "int = 42"
+    let bindings = s.Call("bindings", {| |}) |> ok
+    has "claim:" bindings
+    lacks "__fsimcp_quotation_" bindings
+
+// Keep regular tests offline. An explicit feed exercises the actual dnx path.
+type QuotationFactAttribute(requireFeed: bool) as this =
+    inherit FactAttribute()
+    do
+        let missing name = String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable name)
+        if missing "FSIMCP_PROVE_SOURCE" && (requireFeed || missing "FSIMCP_QUOTATIONS_PATH") then
+            this.Skip <- "Set FSIMCP_PROVE_SOURCE to the folder of pinned DotNetProve packages."
+
+[<QuotationFact(false)>]
+let ``prove_quotation checks live bindings and exposes only real verdicts`` () =
+    use s = start ()
+    let prove expr = s.Call("prove_quotation", {| expr = expr; budget_ms = 30000 |})
+    s.Eval "let grows = <@ fun (x: int) -> x + 1 > x @>\n6 * 7" |> ok |> ignore
+    let bad = prove "grows" |> proofStatus "counterexample"
+    Assert.Contains("x = 2147483647", bad.GetProperty("inputs").[0].GetString())
+    prove "<@ fun x -> x = System.Int32.MaxValue || (%grows) x @>" |> proofStatus "proved" |> ignore
+    prove "<@ fun x -> x / 2 > x @>" |> proofStatus "unsupported" |> ignore
+    prove """(printfn "proved"; grows)""" |> proofStatus "counterexample" |> ignore
+    let kept = s.Eval "it" |> ok
+    has "int = 42" kept
+    lacks "proved" kept
+    s.Reset() |> ok |> ignore
+    prove "grows" |> proofStatus "invalid" |> ignore
+
+[<QuotationFact(false)>]
+let ``prove_quotation composes live predicates after loading a project`` () =
+    use s = start ()
+    s.LoadProject(copyFixture "SampleLib") |> ok |> ignore
+    s.Eval "let positive = <@ fun (x:int) -> x > 0 @>" |> ok |> ignore
+    let expr = "<@ fun x y -> not ((%positive) x && (%positive) y) || x + y > 0 @>"
+    let bad = s.Call("prove_quotation", {| expr = expr |}) |> proofStatus "counterexample"
+    Assert.Equal(2, bad.GetProperty("inputs").GetArrayLength())
+    s.Eval "SampleLib.Lib.version" |> ok |> has "int = 1"
+
+[<Fact>]
+let ``mutate_quotation requires a typed postcondition`` () =
+    use s = start ()
+    for post in [""; "true"; "missing"] do
+        s.Call("mutate_quotation", {| expr = "<@ fun (x:int) -> x + 1 @>"; postcondition = post |})
+        |> proofStatus "invalid" |> ignore
+
+[<QuotationFact(false)>]
+let ``mutate_quotation changes only the implementation and requires a valid baseline`` () =
+    use s = start ()
+    s.Eval "let eligible = <@ fun (income:int) -> income <= 10 @>\n6 * 7" |> ok |> ignore
+    let check expr post status =
+        s.Call("mutate_quotation", {| expr = expr; postcondition = post; budget_ms = 30000 |})
+        |> proofStatus status
+    let weak = check "eligible" "<@ fun income accepted -> income <= 10 || not accepted @>" "survived"
+    let edits = weak.GetProperty("report").GetProperty("mutations").EnumerateArray() |> Seq.toList
+    Assert.All(edits, fun row -> Assert.StartsWith("Spec::Implementation(", row.GetProperty("method").GetString()))
+    Assert.Contains(edits, fun row -> row.GetProperty("status").GetString() = "survived" &&
+                                      row.GetProperty("counterexample").[0].GetString().StartsWith("income = 10 "))
+    let exact = check "eligible" "<@ fun income accepted -> accepted = (income <= 10) @>" "covered"
+    Assert.True(exact.GetProperty("report").GetProperty("counts").GetProperty("killed").GetInt32() > 0)
+    check "eligible" "<@ fun income accepted -> accepted = (income < 10) @>" "counterexample" |> ignore
+    check "eligible" "<@ fun (x:int) (y:int) -> x = y @>" "unsupported" |> ignore
+    check "<@ fun (x:int) -> x @>" "<@ fun (x:int) result -> x = result @>" "unresolved" |> ignore
+    s.Eval "it" |> ok |> has "int = 42"
+
+[<QuotationFact(true)>]
+let ``prove_quotation retries failed dnx resolution and reuses it across calls`` () =
+    let temp = Directory.CreateTempSubdirectory("fsi dnx ")
+    try
+        let cache = Path.Combine(temp.FullName, "cache")
+        let feed = Directory.CreateDirectory(Path.Combine(temp.FullName, "feed"))
+        use s = (new Server(env = ["FSIMCP_QUOTATIONS_PATH", ""; "FSIMCP_PROVE_SOURCE", feed.FullName
+                                   "NUGET_PACKAGES", cache; "DOTNET_CLI_HOME", temp.FullName])).Start()
+        s.Eval "let claim = <@ fun (x:int) -> x = x @>" |> ok |> ignore
+        Assert.False(Directory.Exists(Path.Combine(cache, "dotnetprove")))
+        let verify expected = s.Call("prove_quotation", {| expr = "claim" |}) |> proofStatus expected |> ignore
+        verify "unresolved"
+        let source = Environment.GetEnvironmentVariable "FSIMCP_PROVE_SOURCE"
+        for package in Directory.GetFiles(source, "DotNetProve.*nupkg") do
+            File.Copy(package, Path.Combine(feed.FullName, Path.GetFileName package))
+        verify "proved"
+        Assert.True(Directory.Exists(Path.Combine(cache, "dotnetprove")))
+        feed.Delete(true)
+        verify "proved"
+    finally
+        temp.Delete(true)
 
 // ---------------------------------------------------------------- eval
 

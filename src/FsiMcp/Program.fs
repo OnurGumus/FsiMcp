@@ -9,7 +9,7 @@ An MCP server (stdio) that gives AI agents a persistent, project-aware F# Intera
 It is started by an MCP client, not by hand. For example, with Claude Code:
   claude mcp add fsi -- fsi-mcp
 
-Tools: load_project, eval, typecheck, reset.
+Tools: load_project, eval, typecheck, prove_quotation, mutate_quotation, reset.
 Docs: https://github.com/OnurGumus/FsiMcp
 
 Options:

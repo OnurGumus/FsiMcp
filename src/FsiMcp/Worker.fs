@@ -239,8 +239,9 @@ let private formatNs (ns: float) =
 let private formatBytesPerCall (b: float) =
     b.ToString((if b >= 100.0 then "F0" else "0.##"), Globalization.CultureInfo.InvariantCulture)
 
-/// Prefix of the bindings `measure` makes; `bindings` never lists them.
+/// Keep internal measurement and quotation bindings out of the public listing.
 let private measurePrefix = "__fsimcp_measure_"
+let private proofPrefix = "__fsimcp_quotation_"
 
 /// FSI API compatibility. `dotnet fsi` defines the `fsi` object (an InteractiveSession); a hosted
 /// FsiEvaluationSession does not, so scripts that use `fsi.CommandLineArgs` fail with FS0039. Every
@@ -270,6 +271,7 @@ type private Session(refs: string list, outCap: Capture, errCap: Capture) =
         outCap.Drain() |> ignore
         errCap.Drain() |> ignore
     let mutable measures = 0
+    let mutable proofs = 0
 
     /// Run `f` on a fresh thread with a big stack (deep recursion is common in F#); rethrows its exception.
     let onBigStack (f: unit -> 'T) : 'T =
@@ -467,10 +469,54 @@ type private Session(refs: string list, outCap: Capture, errCap: Capture) =
         errCap.Write pendingErr
         outcome
 
+    /// Evaluate just the expression constructing the quotation. Only the
+    /// real library's returned union can supply a verdict, never FSI output.
+    member _.CheckQuotation(expr: string, postcondition: string option, budgetMs: int) =
+        let pendingOut, pendingErr = outCap.Drain(), errCap.Drain()
+        let read (expr: string) =
+            // EvalExpression overwrites the user's "it". Bind a typed
+            // expression instead, so non-quotations fail before evaluation.
+            proofs <- proofs + 1
+            let name = proofPrefix + string proofs
+            let body = expr.Replace("\r\n", "\n").Split('\n') |> Array.map (fun l -> "        " + l) |> String.concat "\n"
+            let code = $"let {name} : global.Microsoft.FSharp.Quotations.Expr<_> = (\n{body}\n    )"
+            match onBigStack (fun () -> fsi.EvalInteractionNonThrowing code) with
+            | Choice1Of2 _, _ ->
+                match fsi.TryFindBoundValue name with
+                | Some value ->
+                    match value.Value.ReflectionValue with
+                    | :? Microsoft.FSharp.Quotations.Expr as q -> Ok q
+                    | _ -> Error "Expected a typed quotation."
+                | None -> Error "Could not read the typed quotation."
+            | Choice2Of2 ex, diagnostics ->
+                let errors =
+                    diagnostics
+                    |> Array.filter (fun d -> d.Severity = FSharpDiagnosticSeverity.Error)
+                    |> Array.map (fun d ->
+                        let line, col = max 1 (d.StartLine - 1), max 1 (d.StartColumn - 7)
+                        $"({line},{col}): error {d.ErrorNumberText}: {d.Message}")
+                    |> String.concat "\n"
+                Error (if errors = "" then (innermost ex).Message else errors)
+        try
+            try
+                match read expr, postcondition with
+                | Error message, _ -> QuotationProof.result "invalid" message
+                | Ok q, None -> QuotationProof.check budgetMs q None
+                | Ok q, Some post ->
+                    match read post with
+                    | Error message -> QuotationProof.result "invalid" ("postcondition: " + message)
+                    | Ok property -> QuotationProof.check budgetMs q (Some property)
+            with ex -> QuotationProof.result "unresolved" (innermost ex).Message
+        finally
+            outCap.Drain() |> ignore
+            errCap.Drain() |> ignore
+            outCap.Write pendingOut
+            errCap.Write pendingErr
+
     /// What the session has bound so far: name and type.
     member _.Bindings() : string * bool =
         let ctx = FSharpDisplayContext.Empty.WithShortTypeNames true
-        match fsi.GetBoundValues() |> List.filter (fun b -> not (b.Name.StartsWith measurePrefix)) with
+        match fsi.GetBoundValues() |> List.filter (fun b -> not (b.Name.StartsWith measurePrefix || b.Name.StartsWith proofPrefix)) with
         | [] -> "No bindings yet.", false
         | values ->
             values
@@ -543,7 +589,8 @@ type private Session(refs: string list, outCap: Capture, errCap: Capture) =
         (if text = "" then "ok (no errors)" else text), hasErrors
 
 /// Worker entry point. Requests: {op: init, refs, native, projectCompiler, prelude} | {op: eval, code} | {op: typecheck, code}
-/// | {op: bindings} | {op: measure, expr, iterations}; every reply is {text, isError}, some with extra fields.
+/// | {op: bindings} | {op: prove_quotation, expr, budget_ms} | {op: measure, expr, iterations}.
+/// Every reply is {text, isError}, some with extra fields.
 let run (replyHandle: string) =
     use pipe = new Pipes.AnonymousPipeClientStream(Pipes.PipeDirection.Out, replyHandle)
     use protocolOut = new StreamWriter(pipe, UTF8Encoding(false))
@@ -590,6 +637,14 @@ let run (replyHandle: string) =
                 replyWith (text, isError) [ "stats", box {| elapsedMs = ms; allocatedBytes = bytes; gen0 = gcs[0]; gen1 = gcs[1]; gen2 = gcs[2] |} ]
             | "typecheck", Some s -> reply (s.Typecheck(str r "code"))
             | "bindings", Some s -> reply (s.Bindings())
+            | ("prove_quotation" | "mutate_quotation") as op, Some s ->
+                let post = if op = "mutate_quotation" then Some(str r "postcondition") else None
+                let proof = s.CheckQuotation(str r "expr", post, argInt r "budget_ms" 10000)
+                let data =
+                    {| status = proof.Status; reason = clip 6000 proof.Reason; inputs = proof.Inputs
+                       report = proof.Report; restarted = false |}
+                let ok = if post.IsSome then proof.Status = "covered" else proof.Status = "proved"
+                replyWith (QuotationProof.describe proof, not ok) [ "proof", box data ]
             | "measure", Some s ->
                 match s.Measure(str r "expr", (match r.TryGetProperty "iterations" with | true, v -> v.GetInt32() | _ -> 0)) with
                 | text, isError, Some m ->
